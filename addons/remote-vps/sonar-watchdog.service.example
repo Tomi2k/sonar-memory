@@ -1,0 +1,13 @@
+[Unit]
+Description=Sonar Health Watchdog (checks /run/sonar/mcp.sock and restarts sonar.service if unhealthy)
+After=sonar.service
+
+[Service]
+Type=oneshot
+# Restrict orphan cleanup to the dedicated non-root SSH client user (adjust username if different).
+ExecStart=/usr/bin/python3 -I /opt/sonar/addons/remote-vps/sonar-watchdog.py --orphan-user sonar-client
+TimeoutStartSec=90
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes

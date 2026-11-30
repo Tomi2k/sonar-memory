@@ -123,6 +123,19 @@ sonar-check --hook
 
 ---
 
+## Optional Add-on: Shared Private VPS Hub (`addons/remote-vps/`)
+
+Single-machine local mode above is all you need if you work on one computer. If you use **multiple machines** (for example, a MacBook plus one or more Linux servers) and want all of them to share **one private Sonar memory** without any cloud provider, enable the optional Remote VPS Hub add-on:
+
+- **One central offline daemon on your own Linux VPS** (`deploy/sonar.service.example` with `PrivateNetwork=yes`, zero exposed TCP ports).
+- **Self-healing SSH Unix-socket tunnel (`addons/remote-vps/remote-tunnel.py`):** Forwards the remote Unix socket to your laptop, detects macOS route/VPN/sleep changes, and automatically fails over across ordered SSH targets (e.g. WireGuard first, public SSH second).
+- **Resilient MCP proxy (`addons/remote-vps/remote-client.py`):** Keeps your agent's MCP session alive across transient Wi-Fi or VPN drops instead of failing the session.
+- **Server watchdog (`addons/remote-vps/sonar-watchdog.py`):** Checks `/health` every 2 minutes via systemd timer, cleans up detached `sonar-mcp` orphans, and restarts `sonar.service` if unhealthy.
+
+Full step-by-step setup and security notes: **[`docs/remote-vps.md`](docs/remote-vps.md)**.
+
+---
+
 ## Real Measured Benchmarks (`✓ measured`)
 
 Every number below was measured on a real production corpus (**22,485 deduplicated documents** / **321,906 chunks** / **101,330 curated INT8 vectors**, mixed German & English engineering, documentation, and decision records) across **120 authentic queries** (27 exact IDs, 35 German, 20 English, 20 cross-lingual DE↔EN, 10 project-filtered, 8 multi-topic reference queries) on an 8-core x86_64 Linux server (`Node 24.x`, `SQLite 3.x`).

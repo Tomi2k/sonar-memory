@@ -1,0 +1,22 @@
+{
+  "socket": "~/.local/state/sonar/mcp.sock",
+  "remoteSocket": "/run/sonar/mcp.sock",
+  "remoteBin": "/usr/local/bin/sonar-mcp",
+  "tunnelLabel": "local.sonar.tunnel",
+  "tunnelTargets": [
+    {
+      "name": "wireguard",
+      "probeHost": "10.0.0.1",
+      "probePort": 22,
+      "sshDest": "sonar-client@10.0.0.1",
+      "sshArgs": ["-i", "~/.ssh/id_ed25519"]
+    },
+    {
+      "name": "public-ssh",
+      "probeHost": "203.0.113.10",
+      "probePort": 22,
+      "sshDest": "sonar-client@203.0.113.10",
+      "sshArgs": ["-i", "~/.ssh/id_ed25519"]
+    }
+  ]
+}

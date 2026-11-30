@@ -1,0 +1,11 @@
+[Unit]
+Description=Sonar Health Watchdog Timer (every 2 minutes)
+
+[Timer]
+OnBootSec=60s
+OnUnitActiveSec=2min
+AccuracySec=15s
+Unit=sonar-watchdog.service
+
+[Install]
+WantedBy=timers.target

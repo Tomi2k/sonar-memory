@@ -1,0 +1,132 @@
+# Optional Add-on: Shared Private VPS Hub (`addons/remote-vps/`)
+
+By default, Sonar runs locally on one computer. That is the simplest setup when you only work on one laptop or workstation.
+
+Use this optional add-on when you want **one shared Sonar memory across multiple machines** — for example, your MacBook plus one or more Linux servers — without any cloud service and without opening any TCP port for Sonar.
+
+---
+
+## How It Works (In Plain English)
+
+```text
+  Laptop / MacBook (Claude, Codex, Antigravity, Grok)
+        │  MCP stdio
+        ▼
+  addons/remote-vps/remote-client.py   (stays alive across Wi-Fi / VPN switches)
+        │  local Unix socket (~/.local/state/sonar/mcp.sock)
+        ▼
+  addons/remote-vps/remote-tunnel.py   (SSH Unix-socket tunnel + automatic reconnect)
+        │  SSH over WireGuard (primary) or public SSH (fallback)
+        ▼
+  Private Linux VPS (/run/sonar/mcp.sock)
+        ├── sonar.service              (PrivateNetwork=yes, single SQLite writer)
+        ├── sonar-reindex.timer        (periodic atomic index updates)
+        └── sonar-watchdog.timer       (restarts sonar.service if unhealthy)
+```
+
+1. **One canonical brain on your own Linux VPS:** `sonar.service` owns `memory.db`, the offline ONNX models, and the derived search index. It still runs with `PrivateNetwork=yes` — zero outbound cloud calls, zero exposed TCP ports.
+2. **Self-healing SSH Unix-socket tunnel on your laptop (`remote-tunnel.py`):** Forwards `/run/sonar/mcp.sock` on your VPS to `~/.local/state/sonar/mcp.sock` on your Mac or Linux laptop. On macOS, it listens to `route -n monitor` and probes `/health` every 15 seconds, automatically failing over between ordered SSH targets (for example WireGuard first, public SSH second).
+3. **Resilient MCP client (`remote-client.py`):** Replaces `server/client.py` on client machines. If your laptop wakes from sleep or switches Wi-Fi/VPN mid-session, `remote-client.py` retries read-only requests while the tunnel reconnects instead of crashing your agent's MCP connection.
+4. **Server watchdog (`sonar-watchdog.py`):** Runs every 2 minutes via `systemd` timer on the VPS, verifies `/health`, cleans up detached `sonar-mcp` orphans whose SSH session died, and restarts `sonar.service` if two consecutive health checks fail.
+
+---
+
+## Step 1 — Set Up the Central Linux VPS
+
+1. Create dedicated non-root accounts (`sonar` for the daemon and `sonar-client` in group `sonar` for SSH tunnel access), clone the repository to `/opt/sonar`, lock ownership to **`root:root` (`0755`) BEFORE running the installer as `root`**, and keep runtime data in `/var/lib/sonar` owned by `sonar:sonar` (`0700`):
+   ```bash
+   sudo useradd --system --no-create-home --shell /usr/sbin/nologin sonar
+   sudo useradd --create-home --groups sonar --shell /usr/sbin/nologin sonar-client
+   sudo chown -R root:root /opt/sonar
+   sudo chmod -R a+rX,go-w /opt/sonar
+   sudo SONAR_DATA_DIR=/var/lib/sonar SONAR_CONFIG_DIR=/etc/sonar SONAR_BIN_DIR=/usr/local/bin /opt/sonar/scripts/install.sh
+   sudo chown -R root:root /opt/sonar
+   sudo chmod -R a+rX,go-w /opt/sonar
+   sudo chown -R sonar:sonar /var/lib/sonar
+   sudo chmod 700 /var/lib/sonar
+   ```
+2. Grant the `sonar` daemon group read-only access to `/etc/sonar`, `/etc/sonar/config.json`, and `/etc/sonar/policy.json` (**owned by `root:sonar`**, directory `0750`, files `0640` — writable only by `root`; `sonar-watchdog.py` refuses configs that are symlinked, non-root-owned, or group/world-writable). Set `"socket": "/run/sonar/mcp.sock"` and `"socketMode": 432` (`0660`) so `sonar-client` can reach the socket:
+   ```bash
+   sudo chown root:sonar /etc/sonar /etc/sonar/config.json /etc/sonar/policy.json
+   sudo chmod 0750 /etc/sonar
+   sudo chmod 0640 /etc/sonar/config.json /etc/sonar/policy.json
+   ```
+3. Harden the dedicated `sonar-client` SSH account in `/etc/ssh/sshd_config` so a compromised tunnel key cannot open TCP tunnels, X11, agent forwarding, or an interactive shell:
+   ```sshdconfig
+   Match User sonar-client
+       AllowTcpForwarding no
+       AllowStreamLocalForwarding local
+       PermitTTY no
+       X11Forwarding no
+       AllowAgentForwarding no
+       # If you do NOT use the one-shot SSH fallback, also disable remote commands:
+       # ForceCommand /usr/sbin/nologin
+   ```
+4. Install the systemd units from `deploy/`:
+   - `deploy/sonar.service.example` → `/etc/systemd/system/sonar.service`
+   - `deploy/sonar-reindex.service.example` + `.timer.example` → `/etc/systemd/system/`
+5. *(Optional, recommended)* Install the watchdog from `addons/remote-vps/`:
+   ```bash
+   sudo cp addons/remote-vps/sonar-watchdog.service.example /etc/systemd/system/sonar-watchdog.service
+   sudo cp addons/remote-vps/sonar-watchdog.timer.example /etc/systemd/system/sonar-watchdog.timer
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now sonar.service sonar-reindex.timer sonar-watchdog.timer
+   ```
+6. Verify on the VPS:
+   ```bash
+   python3 -I /opt/sonar/addons/remote-vps/sonar-watchdog.py --check-only
+   ```
+
+---
+
+## Step 2 — Connect Your Mac or Linux Workstation
+
+1. Copy the client configuration example with strict permissions (`0600` — both scripts fail closed if `client.json` is group/world-writable or a symlink):
+   ```bash
+   mkdir -p ~/.config/sonar ~/.local/state/sonar
+   chmod 700 ~/.config/sonar ~/.local/state/sonar
+   install -m 0600 addons/remote-vps/client.example.json ~/.config/sonar/client.json
+   ```
+2. Edit `~/.config/sonar/client.json`:
+   - Replace `sonar-client@203.0.113.10` (and optional WireGuard target `10.0.0.1`) with your own SSH user and server hostname/IP.
+   - Ensure key-based non-interactive SSH login works (`BatchMode=yes`, e.g. `~/.ssh/id_ed25519` with `ssh-agent`).
+   - Remove the `wireguard` entry if you only use a single SSH target.
+3. Point your MCP client wrapper (`~/.local/bin/sonar-mcp`) at `addons/remote-vps/remote-client.py`:
+   ```bash
+   #!/usr/bin/env bash
+   exec python3 -I /path/to/sonar-memory/addons/remote-vps/remote-client.py "$@"
+   ```
+4. Start the persistent tunnel supervisor:
+   - **macOS (`launchd`):** Copy `addons/remote-vps/local.sonar.tunnel.plist.example` to `~/Library/LaunchAgents/local.sonar.tunnel.plist`, update the paths, and load it:
+     ```bash
+     launchctl bootstrap "gui/$(id -u)" ~/Library/LaunchAgents/local.sonar.tunnel.plist
+     ```
+   - **Linux (`systemd --user`):** Copy `addons/remote-vps/sonar-tunnel.service.example` to `~/.config/systemd/user/sonar-tunnel.service`, update the path, and enable it:
+     ```bash
+     systemctl --user daemon-reload
+     systemctl --user enable --now sonar-tunnel.service
+     ```
+
+---
+
+## Step 3 — Verify
+
+Check tunnel health and live status:
+
+```bash
+cat ~/.local/state/sonar/tunnel-status.json
+~/.local/bin/sonar-mcp memory_stats '{}'
+```
+
+You should see `"ok": true` in `tunnel-status.json` and your VPS index stats returned over the forwarded socket.
+
+---
+
+## Security & Limits
+
+- **No exposed TCP ports:** Sonar never binds a network port. Socket paths must be absolute Unix paths (rejecting numeric ports, relative paths, `..`, and `:`). SSH runs with `StreamLocalBindUnlink=yes`, `StreamLocalBindMask=0177`, `ExitOnForwardFailure=yes`, `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`, and `BatchMode=yes`.
+- **Strict input validation & fail-closed config:** `remote-tunnel.py` and `remote-client.py` refuse symlinked or group/world-writable `client.json` files, validate `sshDest` and `remoteBin`, allow only a minimal set of non-code-executing SSH flags (`-i`, `-p`, `-J`, `-l`, `-4`, `-6` — custom `-F` config files are rejected), and pass `--` before the SSH destination. `sonar-watchdog.py` enforces `lstat`/`O_NOFOLLOW` root-ownership and `0640`/`0600` mode checks on `/etc/sonar/config.json`, validates `--service`, `--socket`, `--orphan-user`, and `--orphan-pattern` strictly, refuses to signal UID `0` (root), and re-verifies `/proc/<pid>` UID, `ppid == 1`, `tty_nr == 0`, executable path, and `cmdline` via `pidfd` before sending `SIGTERM` to detached MCP orphans.
+- **Least-privilege state files & safe file ops:** `~/.local/state/sonar` is verified to be a non-symlink, user-owned, non-world-writable directory (`0700`); `tunnel-status.json` is written atomically via `NamedTemporaryFile` (`0600`); `tunnel.log` opens with `O_NOFOLLOW`; `unlink_socket()` refuses to unlink non-socket files.
+- **Bounded responses & idempotency:** `/health` reads are capped at 64 KiB, RPC responses at 16 MiB, and non-read-only write calls are never replayed across multiple SSH fallback targets.
+- **Single source of truth:** `remote-client.py` never creates a silent local fallback database when offline; instead, it returns a clean JSON-RPC `-32000` error while keeping the MCP stdio process alive for instant recovery once connectivity returns.
+- **Platform notes:** Immediate route-change detection (`route -n monitor` + `scutil`) runs on macOS. On Linux clients, `remote-tunnel.py` relies on SSH keepalives (`ServerAliveInterval=10`) and 15-second `/health` probes.
