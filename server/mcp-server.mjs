@@ -19,7 +19,7 @@ const SUPPORTED_PROTOCOLS = new Set(['2025-11-25', '2025-06-18', '2024-11-05']);
 export const TOOL_CATALOGUE = [
   {
     name: 'memory_search_unified',
-    description: 'Search across all namespaces (SQLite FTS5 + INT8 vector scan + status redirect + optional local cross-encoder). Returns source IDs and previews; memory_source reads full originals.',
+    description: 'Search across all namespaces (SQLite FTS5 + INT8 vector scan + status redirect + optional local cross-encoder). Returns source IDs and previews; memory_source reads full originals. ALWAYS read the response fields `unmatchedTerms`, `lowConfidence`, `stale` and `guidance`: if `lowConfidence` or `stale` is true, the results are not evidence. Check the original sources before answering "nothing is known", and tell the user when the index is stale.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -39,7 +39,7 @@ export const TOOL_CATALOGUE = [
   },
   {
     name: 'memory_search',
-    description: 'Alias for memory_search_unified (SQLite FTS5 + INT8 vector scan + status redirect + optional rerank).',
+    description: 'Alias for memory_search_unified (SQLite FTS5 + INT8 vector scan + status redirect + optional rerank). Read `unmatchedTerms`, `lowConfidence`, `stale` and `guidance`; on `lowConfidence` or `stale` the results are not evidence.',
     inputSchema: {
       type: 'object',
       properties: {
