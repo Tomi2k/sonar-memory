@@ -13,4 +13,5 @@ config.local.json
 policy.local.json
 eval/queries.private.jsonl
 eval/*.out.json
+.sonar-wd-test-*/
 .sonar-data/
