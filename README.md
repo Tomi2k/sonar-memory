@@ -118,6 +118,7 @@ Never start a session with a dead memory backend again. Add `sonar-check --hook`
 ```bash
 # Prints nothing when healthy (<20 ms local socket, 20 s cache for SSH).
 # Immediately prints an informational [SONAR-DOWN] notice if unreachable.
+# Prints [SONAR-STALE] if the service answers but its index build fails or has stopped.
 sonar-check --hook
 ```
 
@@ -203,6 +204,17 @@ sonar history --ref "patterns/old-rule"
 sonar stats
 sonar-check
 ```
+
+### 6. Index Freshness & Evidence Signals
+A memory service can answer while its index is out of date: the previous index generation keeps loading, so `/health` stays `ready` even when every rebuild fails. Sonar makes that state visible instead of silently returning old results.
+
+- **`build-status.json`** (in the index directory): `ingest/reindex.mjs` records every run, including failed ones — status, failure streak, confirmed journal position, total duration (`lastBuildMs`), and duration per phase (`phaseMs`).
+- **`freshness`** in `/health`, `memory_stats`, and every search response (`coverage.freshness`). The index always counts as `stale` after 3 failed runs in a row (a run that is killed without a status record counts as failed), when a run hangs for more than 3 hours, when a built generation has not been loaded for 30 minutes, or when a successful run started after a stored change and that change is still missing after 2 hours.
+- **Scheduled indexing:** if a timer rebuilds the index (Linux units in `deploy/`), set `"freshness": { "scheduledIndexing": true }` in the config. The index then also counts as `stale` when no run happened for 60 minutes, when no run succeeded for 3 hours, or when `build-status.json` is missing 60 minutes after the server started. The default is `false`: after a manual `reindex` a quiet builder is normal, and edits to Markdown files only become searchable with the next `reindex` run. All limits can be changed under `freshness.thresholds` (names as in `core/build-status.mjs`).
+- **Search response signals:** `unmatchedTerms` (query words with no occurrence in any source the search may show), `lowConfidence` (a query word is unmatched, or no shown result has a lexical match), `stale`, `guidance`, and `warning`. If `lowConfidence` or `stale` is set, the results are similar text, not evidence — an agent should check the original sources before it answers "nothing is known". Limits: an occurrence in an untrusted source counts as an occurrence (results carry their own `untrusted` flag), and a word that occurs 300 times or more only outside the active filter does not raise `unmatchedTerms`.
+- **Exact key in a longer query:** a key-like word (at least 12 characters and 2 separators, e.g. `billing-migration-plan-2026`) pins its source to rank 1 if exactly one trusted source carries that key. Untrusted sources are never pinned and cannot cancel the pin.
+- **Cache maintenance cannot block the index:** orphaned vectors are pruned after the new generation is active, without an SQLite temp table. After 10 failed prunes in a row `freshness.warnings` reports it; the index itself stays current.
+- **Systemd units:** `sonar-reindex.service.example` gives the builder a private temp directory (`PrivateTmp=yes`, `SQLITE_TMPDIR`), because `ProtectSystem=strict` leaves SQLite without a writable temp path. `sonar-reindex.timer.example` waits 15 minutes after a run ends, so a long build does not make the indexer run without a pause. After any change to the unit or the builder, run one full build through the real unit (`systemctl start sonar-reindex.service`) and check for exit code 0 and a new `builtAt` — a fast skip proves nothing.
 
 ---
 

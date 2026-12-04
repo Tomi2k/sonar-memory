@@ -76,6 +76,16 @@ Use this optional add-on when you want **one shared Sonar memory across multiple
    ```bash
    python3 -I /opt/sonar/addons/remote-vps/sonar-watchdog.py --check-only
    ```
+   Set `"freshness": { "scheduledIndexing": true }` in `/etc/sonar/config.json`, because `sonar-reindex.timer` rebuilds the index on this host; a stopped timer then counts as a stale index.
+
+   The watchdog also reads `status.freshness` from `/health`. When the index turns stale (failing or stopped index build) it reports the reason once, and once more when the index is current again; while it is stale it sends one reminder per 24 hours. Without a notify command the message goes to the journal only (and is repeated there up to 3 times). To receive these messages elsewhere, create `/etc/sonar/watchdog.json` (owned by `root`, mode `0600` or `0640`, not a symlink):
+   ```json
+   { "notify_cmd": ["/usr/local/bin/your-notify-script", "RECIPIENT", "{file}"] }
+   ```
+   `{file}` is replaced by the path of a text file that holds the message. The command runs without a shell, with a 30 second limit. Its executable must be an absolute path without symlinks to a regular file; the file and every directory above it must be owned by `root` and must not be group- or world-writable (for example `/usr/local/bin`), otherwise the watchdog refuses to run it. The message carries the freshness summary that the service reports (reason, counts, error code) with control characters removed. At most 6 state-change messages are sent per 24 hours. State lives in `/var/lib/sonar-watchdog/state.json` (fallback `/run/sonar-watchdog/state.json` when the disk is full); both directories come from `StateDirectory=` and `RuntimeDirectory=` in the unit example. To run only the freshness check (no restart, no orphan cleanup; it still updates the state and sends due messages):
+   ```bash
+   python3 -I /opt/sonar/addons/remote-vps/sonar-watchdog.py --freshness-only
+   ```
 
 ---
 
