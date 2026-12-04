@@ -46,7 +46,8 @@ async function initWorker() {
     rerankDefaultK: cfg.rerankDefaultK ?? 8,
     rerankAdaptiveK: cfg.rerankAdaptiveK ?? 8,
     rerankDeepK: cfg.rerankDeepK ?? 20,
-    rerankTimeoutMs: cfg.rerankTimeoutMs ?? 250
+    rerankTimeoutMs: cfg.rerankTimeoutMs ?? 250,
+    freshness: cfg.freshness || null
   });
 
   try {
