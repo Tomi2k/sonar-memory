@@ -368,8 +368,22 @@ export async function buildIndexGeneration({
   await embedder.init();
   const embInfo = embedder.info();
 
+  // Duration per phase (ms): shows where a build spends its time.
+  const phaseMs = {};
+  let phaseStart = Date.now();
+  const mark = (phase) => {
+    const now = Date.now();
+    phaseMs[phase] = now - phaseStart;
+    phaseStart = now;
+    // A progress callback must never fail a build (after the swap the generation is already active).
+    if (onProgress) {
+      try { onProgress({ stage: 'phase', phase, ms: phaseMs[phase], elapsedMs: now - started }); } catch { /* ignore */ }
+    }
+  };
   const collected = collectAndClassifySources({ database, sourceRoots, policy: pol });
+  mark('collect');
   const screened = screenSources(collected.sources, indexRoot, screenOptions);
+  mark('screen');
   const sources = screened.safe;
 
   // Fingerprint umfasst Quellen + Modell + Normalizer + Chunker + Policy + Trust/Kind/Project + Scanner-Version
@@ -398,6 +412,7 @@ export async function buildIndexGeneration({
       skipped: true,
       reason: 'unchanged-fingerprint',
       generation,
+      canonicalSeq: collected.canonicalSeq,
       modelId: embInfo.modelId,
       sourceCount: sources.length,
       buildMs: Date.now() - started
@@ -502,6 +517,7 @@ export async function buildIndexGeneration({
     screened.safe.length = 0;
     global.gc?.();
 
+    mark('chunk');
     // 2. Längensortiertes Batching (3–4x schneller auf CPU durch minimales Padding!) + SQLite embed-cache.db
     let workList = [...uniqueCacheKeys.entries()].sort((a, b) => a[1].len - b[1].len);
     if (maxPassages && workList.length > maxPassages) {
@@ -630,6 +646,7 @@ export async function buildIndexGeneration({
       }
     }
 
+    mark('embed');
     // 3. Streaming-Ausgabe aller Vektoren aus embed-cache.db nach vectors.i8 + scales.f32 + vectors.f32
     let slotCounter = 0;
     for (let offset = 0; offset < workList.length; offset += 256) {
@@ -660,31 +677,12 @@ export async function buildIndexGeneration({
       assignSlots(batchAssignments);
     }
 
-    // Prune orphaned/purged vectors from embed-cache.db on full builds (keeps active corpus cached!)
-    let prunedCacheEntries = 0;
-    if (!maxPassages) {
-      cacheDb.exec('CREATE TEMP TABLE IF NOT EXISTS _active_keys(k TEXT PRIMARY KEY); DELETE FROM _active_keys;');
-      const insActive = cacheDb.prepare('INSERT OR IGNORE INTO _active_keys(k) VALUES (?)');
-      const loadActive = cacheDb.transaction((keys) => {
-        for (const k of keys) insActive.run(k);
-      });
-      loadActive(uniqueCacheKeys.keys());
-      const delInfo = cacheDb.prepare(
-        'DELETE FROM embeddings WHERE model_id = ? AND cache_key NOT IN (SELECT k FROM _active_keys)'
-      ).run(embInfo.modelId);
-      prunedCacheEntries = delInfo.changes || 0;
-      cacheDb.exec('DROP TABLE _active_keys;');
-      if (prunedCacheEntries > 0) {
-        try { cacheDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
-      }
-    }
-
     // Binäre Vektordateien sauber schließen
     fs.closeSync(fdI8); fdI8 = null;
     fs.closeSync(fdScales); fdScales = null;
     fs.closeSync(fdF32); fdF32 = null;
-    cacheDb.close();
 
+    mark('vectors');
     // 4. Metadaten schreiben + FTS5 optimieren + Integrität prüfen
     const buildMs = Date.now() - started;
     const metaPairs = {
@@ -734,6 +732,7 @@ export async function buildIndexGeneration({
     db.close();
     db = null;
 
+    mark('finalize');
     // 5. Atomar an Zielort schieben und optional CURRENT setzen
     if (fs.existsSync(finalDir)) {
       const aside = path.join(indexRoot, `.replaced-${generation}-${process.pid}`);
@@ -751,7 +750,29 @@ export async function buildIndexGeneration({
       cleanupOldGenerations(indexRoot, generation, 2, collected.latestPurgeSeq);
     }
 
-    return { ...metaPairs, prunedCacheEntries };
+    mark('activate');
+    // 6. Maintenance AFTER the swap: remove orphaned vectors from embed-cache.db.
+    // A failure here must never block the generation that is already active. When this step ran before
+    // the swap, one failing prune (e.g. no writable SQLite temp directory under ProtectSystem=strict)
+    // stopped every build while the old generation kept serving. Only corruption stays fatal.
+    let prunedCacheEntries = 0;
+    let prune = { status: 'skipped', pruned: 0 };
+    if (!maxPassages) {
+      try {
+        prunedCacheEntries = pruneEmbedCache(cacheDb, embInfo.modelId, uniqueCacheKeys);
+        prune = { status: 'ok', pruned: prunedCacheEntries };
+        if (prunedCacheEntries > 0) {
+          try { cacheDb.pragma('wal_checkpoint(TRUNCATE)'); } catch { /* ignore */ }
+        }
+      } catch (err) {
+        const code = String(err?.code || '');
+        if (code.startsWith('SQLITE_CORRUPT') || code.startsWith('SQLITE_NOTADB')) throw err;
+        prune = { status: 'error', pruned: 0, error: String(err?.code || err?.message || err).slice(0, 200) };
+      }
+    }
+
+    mark('prune');
+    return { ...metaPairs, phaseMs, prunedCacheEntries, prune };
   } catch (err) {
     if (fdI8 !== null) { try { fs.closeSync(fdI8); } catch { /* ignore */ } }
     if (fdScales !== null) { try { fs.closeSync(fdScales); } catch { /* ignore */ } }
@@ -764,6 +785,26 @@ export async function buildIndexGeneration({
     try { cacheDb?.close(); } catch { /* ignore */ }
     releaseLock();
   }
+}
+
+/**
+ * Removes cached vectors of one model whose keys no longer belong to the active corpus.
+ * Works without a TEMP table and therefore without an SQLite temp file: reads all (rowid, cache_key)
+ * first, then deletes in batches (an open iterator would lock the connection).
+ * @param {import('better-sqlite3').Database} cacheDb
+ * @param {string} modelId
+ * @param {{ has: (key: string) => boolean }} activeKeys  Map or Set of the active cache keys
+ * @returns {number} number of deleted entries
+ */
+export function pruneEmbedCache(cacheDb, modelId, activeKeys, batchSize = 500) {
+  const rows = cacheDb.prepare('SELECT rowid AS rid, cache_key AS k FROM embeddings WHERE model_id = ?').all(modelId);
+  const stale = [];
+  for (const r of rows) if (!activeKeys.has(r.k)) stale.push(r.rid);
+  if (!stale.length) return 0;
+  const del = cacheDb.prepare('DELETE FROM embeddings WHERE rowid = ?');
+  const delBatch = cacheDb.transaction((ids) => { for (const id of ids) del.run(id); });
+  for (let i = 0; i < stale.length; i += batchSize) delBatch(stale.slice(i, i + batchSize));
+  return stale.length;
 }
 
 function readGenerationCanonicalSeq(genDir) {
