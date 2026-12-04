@@ -184,7 +184,11 @@ if (isJson) {
 }
 
 if (result.ok) {
-  if (!quietOk) {
+  // A reachable service can still serve an outdated index (failing or stopped index build).
+  const fresh = result.status?.freshness;
+  if (fresh?.stale) {
+    console.log(`[SONAR-STALE] ${sanitizeOutput(fresh.summary || 'Search index is stale.', 400)} Recent sources are missing from search: tell the user and check the original sources.`);
+  } else if (!quietOk) {
     const st = result.status || {};
     console.log(
       `[SONAR-OK] ${sanitizeOutput(st.engine || 'sonar', 32)} bereit (${numOrQ(st.sources)} Quellen, ${numOrQ(st.vectors)} Vektoren, ${numOrQ(st.vectorRamMB)} MB RAM, ${numOrQ(result.ms)} ms${result.cached ? ', Cache' : ''})`
