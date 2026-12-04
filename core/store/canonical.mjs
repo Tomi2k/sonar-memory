@@ -754,6 +754,21 @@ export class CanonicalStore {
    * Liefert aktive DB-Einträge, die seit der letzten Index-Generation (`sinceSeq`) neu angelegt oder geändert wurden.
    * Ermöglicht sofortige Sichtbarkeit in `memory_search_unified` ohne Warten auf Reindex!
    */
+  /**
+   * Journal backlog relative to an index position (for the freshness check, O(log n) via the PK).
+   */
+  pendingChangesSince(sinceSeq = 0) {
+    const row = this.db.prepare(
+      'SELECT COUNT(*) AS pendingCount, MIN(ts) AS oldestPendingTs FROM sonar_changes WHERE seq > ?'
+    ).get(Number(sinceSeq) || 0);
+    const max = this.db.prepare('SELECT COALESCE(MAX(seq), 0) AS maxSeq FROM sonar_changes').get();
+    return {
+      maxSeq: Number(max?.maxSeq) || 0,
+      pendingCount: Number(row?.pendingCount) || 0,
+      oldestPendingTs: row?.oldestPendingTs ?? null
+    };
+  }
+
   getDeltaEntriesSince(sinceSeq = 0) {
     const refs = this.db.prepare(
       "SELECT DISTINCT ref FROM sonar_changes WHERE seq > ? AND op = 'upsert' AND ref LIKE 'memory_entries:%'"
