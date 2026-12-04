@@ -21,5 +21,8 @@
   "searchThreads": 2,
   "rerankThreads": 4,
   "reindexThreads": 2,
-  "minMemAvailableGiB": 1.5
+  "minMemAvailableGiB": 1.5,
+  "freshness": {
+    "scheduledIndexing": false
+  }
 }
