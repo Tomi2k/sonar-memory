@@ -3,7 +3,11 @@ Description=Sonar — Periodic Incremental Index Refresh
 
 [Timer]
 OnBootSec=3min
-OnUnitActiveSec=15min
+# Guarantees a run after the timer itself is restarted (deploy).
+OnActiveSec=3min
+# 15 minutes of pause AFTER a run ends. With OnUnitActiveSec (interval from start) a build that
+# takes longer than the interval makes the indexer run without any pause.
+OnUnitInactiveSec=15min
 Persistent=true
 
 [Install]

@@ -8,6 +8,11 @@ Group=sonar
 UMask=0077
 Environment=HOME=/var/lib/sonar
 Environment=NODE_OPTIONS=--max-old-space-size=2048
+# SQLite needs a writable temp directory. ProtectSystem=strict makes /tmp and /var/tmp read-only,
+# so give the unit a private /tmp and point SQLite at a directory inside the writable state path.
+Environment=SQLITE_TMPDIR=/var/lib/sonar/tmp
+WorkingDirectory=/var/lib/sonar
+ExecStartPre=/usr/bin/install -d -m 0700 /var/lib/sonar/tmp
 ExecStart=/usr/bin/node --expose-gc /opt/sonar/ingest/reindex.mjs --config /etc/sonar/config.json --threads 2 --batch-size 16 --min-mem 1.5
 MemoryHigh=3G
 MemoryMax=4G
@@ -15,6 +20,7 @@ CPUQuota=200%
 Nice=10
 IOSchedulingClass=idle
 PrivateNetwork=yes
+PrivateTmp=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/sonar
