@@ -168,3 +168,45 @@ export function extractTrigramTerms(query) {
   const tokens = tokenizeNormalized(query, { dropStopwords: true });
   return [...new Set(tokens.filter((t) => t.length >= 3))].slice(0, 6);
 }
+
+/**
+ * Splits a query into evidence terms for the `unmatchedTerms` signal: normalized content words
+ * (no stopwords, no pure numbers, at least 3 characters) together with the user's own spelling.
+ * Hyphenated and dotted words are split into parts, as in buildSafeFtsQuery.
+ * @returns {{ term: string, original: string }[]}
+ */
+export function extractEvidenceTerms(query, maxTerms = 12) {
+  const out = [];
+  const seen = new Set();
+  for (const rawWord of String(query || '').split(/\s+/)) {
+    const original = rawWord.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    if (!original) continue;
+    for (const tok of tokenizeNormalized(original, { dropStopwords: true })) {
+      for (const part of tok.replace(/[^a-z0-9]/g, ' ').split(/\s+/)) {
+        if (part.length < 3 || STOPWORDS.has(part) || /^\d+$/.test(part) || seen.has(part)) continue;
+        seen.add(part);
+        out.push({ term: part, original });
+        if (out.length >= maxTerms) return out;
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * Key-like words of a multi-word query, normalized: at least 12 characters and at least 2 separators
+ * (- _ . :), e.g. "billing-migration-plan-2026". Ordinary words such as "dev-loop" or "release-notes"
+ * do not count. If exactly 1 trusted source carries this key, it ranks first (see engine.mjs).
+ */
+export function extractKeyLikeTerms(query, maxTerms = 6) {
+  const out = new Set();
+  for (const rawWord of String(query || '').split(/\s+/)) {
+    const w = rawWord.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+    if (w.length >= 12 && w.length <= 140 && /^[\p{L}\p{N}_.:-]+$/u.test(w) && (w.match(/[-_.:]/g) || []).length >= 2) {
+      out.add(normalizeText(w));
+      if (out.size >= maxTerms) break;
+    }
+  }
+  return out;
+}
+

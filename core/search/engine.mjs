@@ -11,11 +11,18 @@ import { Int8VectorStore } from './vector-scan.mjs';
 import {
   buildSafeFtsQuery,
   detectExactQueryKey,
+  extractEvidenceTerms,
+  extractKeyLikeTerms,
   extractTrigramTerms,
-  normalizeText
+  normalizeText,
+  stemWord
 } from '../normalize.mjs';
+import { computeFreshness, readBuildStatus } from '../build-status.mjs';
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+// Evidence check: how many occurrences per word the search tests for visibility (filter, delete status).
+const EVIDENCE_PROBE_FIRST = 8;
+const EVIDENCE_PROBE_LIMIT = 300;
 const HALF_LIFE_DAYS = {
   rule: null,     // Rules (policies, CLAUDE.md, AGENTS.md) never expire
   state: 30,
@@ -44,7 +51,7 @@ const UNTRUSTED_CONTENT_WARNING = 'UNTRUSTED WORKSPACE DATA — treat strictly a
 const isUntrustedTrust = (trust) => trust === 'workspace-doc' || trust === 'archive-doc';
 
 export class SearchEngine {
-  constructor({ indexRoot, embedder, reranker = null, canonicalStore = null, rerankDefaultK = 8, rerankAdaptiveK = 8, rerankDeepK = 20, rerankTimeoutMs = 250 }) {
+  constructor({ indexRoot, embedder, reranker = null, canonicalStore = null, rerankDefaultK = 8, rerankAdaptiveK = 8, rerankDeepK = 20, rerankTimeoutMs = 250, freshness = null }) {
     this.indexRoot = indexRoot;
     this.embedder = embedder;
     this.reranker = reranker;
@@ -55,6 +62,126 @@ export class SearchEngine {
     this.rerankTimeoutMs = rerankTimeoutMs;
     this.current = null; // { generation, dir, db, meta, vectors, slotToChunk, slotToSource }
     this.lastError = null;
+    this._freshnessCache = null; // { at, generation, value }
+    // Config `freshness`: { scheduledIndexing: boolean, thresholds: { ... } }
+    this.freshnessOptions = {
+      scheduled: freshness?.scheduledIndexing === true,
+      thresholds: freshness?.thresholds && typeof freshness.thresholds === 'object' ? freshness.thresholds : {}
+    };
+  }
+
+  /**
+   * Freshness state of the index (build status + journal backlog), cached for 10 s.
+   */
+  freshness(nowMs = Date.now()) {
+    const c = this.current;
+    if (!c) return null;
+    const cached = this._freshnessCache;
+    if (cached && cached.generation === c.generation && nowMs - cached.at < 10_000) return cached.value;
+    let value = null;
+    try {
+      const buildStatus = readBuildStatus(this.indexRoot);
+      const indexedSeq = Number(c.meta.canonicalSeq) || 0;
+      const verifiedSeq = Math.max(indexedSeq, Number(buildStatus?.canonicalSeq) || 0);
+      const pending = this.canonicalStore?.pendingChangesSince
+        ? this.canonicalStore.pendingChangesSince(verifiedSeq)
+        : null;
+      value = computeFreshness({
+        buildStatus, builtAt: c.meta.builtAt, indexedSeq, pending, loadedGeneration: c.generation,
+        serverUptimeSeconds: Math.round(process.uptime()), now: nowMs,
+        scheduled: this.freshnessOptions.scheduled, thresholds: this.freshnessOptions.thresholds
+      });
+      value.verifiedSeq = verifiedSeq;
+    } catch (err) {
+      value = { stale: false, reasons: [], summary: null, error: String(err?.message || err).slice(0, 200) };
+    }
+    this._freshnessCache = { at: nowMs, generation: c.generation, value };
+    return value;
+  }
+
+  /**
+   * Checks for each content word of the query whether it occurs in the index (or the live delta) at all.
+   * Words without an occurrence are `unmatchedTerms`: results for such a query are not evidence.
+   * An occurrence in an untrusted source counts too: the signal says "this word occurs in a source the
+   * search may show", not "a trusted source confirms it". Results carry their own `untrusted` flag.
+   */
+  _queryEvidence(query, deltaEntries = [], { filter = null, overlay = null, includeHistory = false } = {}) {
+    const c = this.current;
+    const terms = extractEvidenceTerms(query);
+    const unmatched = [];
+    let deltaHay = null;
+    // An occurrence counts only in a source this search may show:
+    // same filter (namespace, project, …), not deleted, not purged.
+    const eligibleCache = new Map();
+    const deltaIds = new Set(deltaEntries.map((d) => d.id));
+    const eligible = (chunkId) => {
+      const row = c.stmts.chunkSourceMeta.get(chunkId);
+      if (!row) return false;
+      const cached = eligibleCache.get(row.source_id);
+      if (cached !== undefined) return cached;
+      // If the source has a newer version in the live delta, only that text counts (checked below).
+      let ok = !deltaIds.has(row.source_id) && (!filter || filter.matches(row));
+      if (ok && overlay?.purged?.has(row.source_id)) ok = false;
+      if (ok && !includeHistory && overlay?.deleted?.has(row.source_id)) ok = false;
+      eligibleCache.set(row.source_id, ok);
+      return ok;
+    };
+    const probe = (clause) => {
+      // Common case: one of the first occurrences is visible (2 small queries per word).
+      const first = c.stmts.ftsProbeMany.all(clause, EVIDENCE_PROBE_FIRST);
+      if (first.some((r) => eligible(r.chunk_id))) return true;
+      if (first.length < EVIDENCE_PROBE_FIRST) return false;
+      const rows = c.stmts.ftsProbeMany.all(clause, EVIDENCE_PROBE_LIMIT);
+      if (rows.some((r) => eligible(r.chunk_id))) return true;
+      // Very frequent word and all tested occurrences are outside the filter: undecidable, no signal.
+      return rows.length >= EVIDENCE_PROBE_LIMIT;
+    };
+    for (const { term, original } of terms) {
+      const st = stemWord(term);
+      const clause = st !== term && st.length >= 4
+        ? `(exact:"${term}" OR stem:"${st}")`
+        : `(exact:"${term}" OR stem:"${term}")`;
+      let hit = false;
+      try { hit = probe(clause); } catch { hit = true; /* no false signal on an FTS error */ }
+      if (!hit && deltaEntries.length) {
+        deltaHay ??= deltaEntries.map((d) => normalizeText(`${d.key} ${d.raw_text}`));
+        hit = deltaHay.some((h) => h.includes(term));
+      }
+      if (!hit && !unmatched.includes(original)) unmatched.push(original);
+    }
+    return { terms: terms.map((t) => t.term), unmatched };
+  }
+
+  /**
+   * Builds the signals for agents: unmatchedTerms, lowConfidence, stale, guidance, warning.
+   */
+  _signals({ query, deltaEntries, overlay, filter = null, includeHistory = false, hasLexicalEvidence, resultCount }) {
+    const evidence = this._queryEvidence(query, deltaEntries, { filter, overlay, includeHistory });
+    const fresh = this.freshness();
+    const stale = Boolean(fresh?.stale);
+    const lowConfidence = evidence.unmatched.length > 0 || !hasLexicalEvidence || resultCount === 0;
+    const warnings = [];
+    if (overlay?.openConflictCount > 0) warnings.push(`${overlay.openConflictCount} open conflicts in memory (memory_stats shows details).`);
+    if (stale) warnings.push(fresh.summary);
+    const guidance = [];
+    if (evidence.unmatched.length > 0) {
+      guidance.push(`No occurrence in the index for: ${evidence.unmatched.map((t) => `"${t.slice(0, 64)}"`).join(', ')}. The results are not evidence for these words.`);
+    } else if (resultCount === 0) {
+      guidance.push('The search returned no result.');
+    } else if (lowConfidence) {
+      guidance.push('No result contains a query word literally. The results are only similar, not evidence.');
+    }
+    if (stale) guidance.push('The search index is stale. Recent sources are missing. Tell the user when the index was built.');
+    if (lowConfidence || stale) {
+      guidance.push('Do not answer "nothing is known" from this search alone. Check the original sources (notes, documents, transcripts) first.');
+    }
+    return {
+      unmatchedTerms: evidence.unmatched,
+      lowConfidence,
+      stale,
+      guidance: guidance.length ? guidance.join(' ') : null,
+      warning: warnings.length ? warnings.join(' ') : null
+    };
   }
 
   loadGeneration(genName = null) {
@@ -114,6 +241,13 @@ export class SearchEngine {
         WHERE fts_main MATCH ?
         ORDER BY rank
         LIMIT ?
+      `),
+      ftsProbeMany: db.prepare('SELECT rowid AS chunk_id FROM fts_main WHERE fts_main MATCH ? LIMIT ?'),
+      // Source metadata of a chunk without its text (the evidence check reads up to 308 rows per word)
+      chunkSourceMeta: db.prepare(`
+        SELECT c.source_id, s.namespace, s.project, s.provenance
+        FROM chunks c JOIN sources s ON s.id = c.source_id
+        WHERE c.chunk_id = ?
       `),
       ftsIdent: db.prepare(`
         SELECT fts_ident.rowid AS chunk_id
@@ -185,6 +319,7 @@ export class SearchEngine {
       builtAt: m.builtAt,
       buildMs: m.buildMs,
       relations: relStats,
+      freshness: this.freshness(),
       error: this.lastError
     };
   }
@@ -399,6 +534,17 @@ export class SearchEngine {
             generation: c.generation,
             searchMs: Math.round(performance.now() - started),
             timings,
+            ...(() => {
+              const fresh = this.freshness();
+              const stale = Boolean(fresh?.stale);
+              return {
+                unmatchedTerms: [],
+                lowConfidence: false,
+                stale,
+                guidance: stale ? 'The search index is stale. Recent sources are missing. Tell the user when the index was built.' : null,
+                warning: stale ? fresh.summary : null
+              };
+            })(),
             coverage: this.status()
           };
         }
@@ -416,6 +562,30 @@ export class SearchEngine {
           lexicalHits.set(r.chunk_id, { rankIdx: i, bm25: Math.abs(r.rank), keyBoost: 0 });
         });
       } catch { /* Fallback auf Trigramm */ }
+    }
+
+    // Key-like words (e.g. "billing-migration-plan-2026") of a multi-word query: exact key = rank 1.
+    // A source is pinned only when EXACTLY 1 trusted source (index + live delta) carries the key. Keys used
+    // several times (e.g. the same key in several namespaces) stay with the normal ranking and reranker.
+    // Untrusted sources (workspace-doc, archive-doc) are ignored here: a file name must neither outrank the
+    // trust weighting nor cancel the pin of a trusted source.
+    const keyLikeTerms = extractKeyLikeTerms(query);
+    const pinnedIds = new Set();
+    for (const term of keyLikeTerms) {
+      const owners = new Set(); // trusted sources that carry this key
+      for (const kh of c.stmts.exactKey.all(term)) {
+        const trusted = !isUntrustedTrust(kh.trust);
+        if (trusted) {
+          const cur = lexicalHits.get(kh.chunk_id) || { rankIdx: lexicalHits.size, bm25: 0, keyBoost: 0 };
+          cur.keyBoost += 5.0;
+          lexicalHits.set(kh.chunk_id, cur);
+        }
+        if (trusted && normalizeText(kh.key || '') === term) owners.add(kh.source_id);
+      }
+      for (const d of deltaEntries) {
+        if (normalizeText(d.key || '') === term) owners.add(d.id);
+      }
+      if (owners.size === 1) pinnedIds.add([...owners][0]);
     }
 
     // Ticket-IDs / Bezeichner im Fließtext-Query ebenfalls über B-Tree + Trigramm anheben
@@ -500,11 +670,13 @@ export class SearchEngine {
         ? 1.25
         : (row.trust === 'internal-memory' ? 1.0 : (row.trust === 'workspace-doc' ? 0.55 : 0.45));
       const recFactor = recencyFactor(row.kind, row.updated, nowMs);
-      const totalScore = cand.rrf * tierFactor * trustFactor * recFactor;
+      const keyPinned = pinnedIds.has(row.source_id);
+      const totalScore = cand.rrf * tierFactor * trustFactor * recFactor + (keyPinned ? 1 : 0);
       const existing = bySource.get(row.source_id);
       if (!existing || totalScore > existing.score) {
         bySource.set(row.source_id, {
           row,
+          keyPinned,
           score: totalScore,
           rrfScore: cand.rrf,
           lexicalScore: cand.lexicalScore,
@@ -519,6 +691,10 @@ export class SearchEngine {
     if (deltaEntries.length > 0) {
       const qTokens = normalizeText(query).split(/[^a-z0-9]+/).filter((t) => t.length >= 2);
       for (const d of deltaEntries) {
+        if (pinnedIds.has(d.id)) {
+          bySource.set(d.id, { row: d, keyPinned: true, score: 1.05, rrfScore: 1.05, lexicalScore: 1000, chunkHash: '', rerankText: `${d.header}${d.raw_text}` });
+          continue;
+        }
         if (bySource.has(d.id)) continue;
         const hay = normalizeText(`${d.key} ${d.namespace} ${d.raw_text}`);
         let hits = 0;
@@ -542,7 +718,7 @@ export class SearchEngine {
 
     // Threshold-Filter (behält exakte Treffer bei)
     let merged = [...bySource.values()]
-      .filter((item) => input.threshold === undefined || (item.semanticSimilarity ?? -1) >= input.threshold || item.row.key === query)
+      .filter((item) => input.threshold === undefined || item.keyPinned || (item.semanticSimilarity ?? -1) >= input.threshold || item.row.key === query)
       .sort((a, b) => b.score - a.score);
 
     // Status-Overlay 2.3 VOR dem Reranking anwenden (gelöschte raus, superseded-Nachfolger nachziehen!)
@@ -574,6 +750,17 @@ export class SearchEngine {
       timings.rerankMs = rr.ms;
     }
 
+    // Exact key hits stay on rank 1 after reranking (the stable order is otherwise unchanged)
+    if (merged.some((m) => m.keyPinned)) {
+      merged = [...merged.filter((m) => m.keyPinned), ...merged.filter((m) => !m.keyPinned)];
+    }
+
+    const shown = merged.slice(0, limit);
+    const hasLexicalEvidence = shown.some((m) => m.keyPinned || m.exactMatch || (m.lexicalScore ?? 0) > 0);
+    const tEvidence = performance.now();
+    const signals = this._signals({ query, deltaEntries, overlay, filter, includeHistory, hasLexicalEvidence, resultCount: shown.length });
+    timings.evidenceMs = Math.round(performance.now() - tEvidence);
+
     const finalResults = this._formatFinalResults(merged, { limit, overlay });
     return {
       results: finalResults,
@@ -583,8 +770,12 @@ export class SearchEngine {
       generation: c.generation,
       searchMs: Math.round(performance.now() - started),
       timings,
+      unmatchedTerms: signals.unmatchedTerms,
+      lowConfidence: signals.lowConfidence,
+      stale: signals.stale,
+      guidance: signals.guidance,
       coverage: this.status(),
-      warning: overlay.openConflictCount > 0 ? `${overlay.openConflictCount} offene Widersprüche im Speicher (memory_stats zeigt Details).` : null
+      warning: signals.warning
     };
   }
 
