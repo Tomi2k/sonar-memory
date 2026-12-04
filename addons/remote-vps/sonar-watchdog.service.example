@@ -6,7 +6,16 @@ After=sonar.service
 Type=oneshot
 # Restrict orphan cleanup to the dedicated non-root SSH client user (adjust username if different).
 ExecStart=/usr/bin/python3 -I /opt/sonar/addons/remote-vps/sonar-watchdog.py --orphan-user sonar-client
-TimeoutStartSec=90
+# Up to 3 notifications of 30 s each plus health probes and one restart.
+TimeoutStartSec=180
+# State of the freshness state machine (1 alert, 1 all-clear). ProtectSystem=strict makes everything
+# else read-only. The runtime directory is the fallback when the disk is full; it must survive the
+# end of each oneshot run.
+StateDirectory=sonar-watchdog
+StateDirectoryMode=0700
+RuntimeDirectory=sonar-watchdog
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

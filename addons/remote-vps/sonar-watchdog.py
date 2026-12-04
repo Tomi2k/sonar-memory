@@ -1,9 +1,15 @@
 #!/usr/bin/env python3
-"""Health watchdog for sonar.service on Linux/VPS + cleanup of detached sonar-mcp orphans."""
+"""Health watchdog for sonar.service on Linux/VPS + cleanup of detached sonar-mcp orphans.
+
+It also watches index freshness: /health can report "ready" while the index build fails or has
+stopped, because the previous generation still loads. The watchdog reads `status.freshness`
+from /health and reports the change to "stale" once and the recovery once.
+"""
 from __future__ import annotations
 import argparse
 import http.client
 import json
+import math
 import os
 import pwd
 import re
@@ -18,6 +24,30 @@ from pathlib import Path
 DEFAULT_SOCK = "/run/sonar/mcp.sock"
 DEFAULT_CONFIG = "/etc/sonar/config.json"
 DEFAULT_SERVICE = "sonar.service"
+DEFAULT_STATE = "/var/lib/sonar-watchdog/state.json"
+# Second state location on a RAM file system: stays writable when the disk is full.
+DEFAULT_FALLBACK_STATE = "/run/sonar-watchdog/state.json"
+DEFAULT_NOTIFY_CONFIG = "/etc/sonar/watchdog.json"
+STALE_CONFIRM_RUNS = 2          # stale in 2 consecutive runs -> 1 alert
+OK_CONFIRM_RUNS = 2             # current again in 2 consecutive runs -> 1 all-clear
+REMINDER_SECONDS = 24 * 3600    # after that at most 1 reminder per 24 h
+MAX_ATTEMPTS = 3                # after 3 failed notifications the change counts as reported (no loop)
+MAX_CHANGE_MESSAGES_PER_DAY = 6 # a flapping state sends at most 6 change messages per 24 h
+NOTIFY_TIMEOUT = 30             # seconds; the unit has TimeoutStartSec=180
+
+
+def _env_seconds(name: str, default: float) -> float:
+    try:
+        return float(os.environ[name])
+    except (KeyError, ValueError):
+        return default
+
+
+RETRY_SECONDS = _env_seconds("SONAR_WATCHDOG_RETRY_SECONDS", 30 * 60)  # gap after a failed notification
+# Without any writable state: 1 notification window per 6 h; with a 2-minute timer at most 1 run falls into it.
+STATELESS_SLOT = _env_seconds("SONAR_WATCHDOG_STATELESS_SLOT", 6 * 3600)
+STATELESS_WINDOW = _env_seconds("SONAR_WATCHDOG_STATELESS_WINDOW", 110)
+LAST_STATUS: dict = {}
 DEFAULT_ORPHAN_PATTERNS = (
     "python3 /usr/local/bin/sonar-mcp",
     "python3 /opt/sonar/server/client.py",
@@ -27,7 +57,8 @@ SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$")
 SAFE_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
 SAFE_ORPHAN_PATTERN_RE = re.compile(r"^(?:python3(?:\.[0-9]+)?\s+)?/[A-Za-z0-9_./-]{4,255}$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
-CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# C0/C1 control characters plus bidirectional overrides and isolates (they can disguise text in a message).
+CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
 def sanitize_text(raw: str, max_len: int = 160) -> str:
@@ -36,8 +67,8 @@ def sanitize_text(raw: str, max_len: int = 160) -> str:
     return " ".join(cleaned.split())[:max_len]
 
 
-def log(msg: str) -> None:
-    print(f"[sonar-watchdog] {sanitize_text(msg, 300)}", flush=True)
+def log(msg: str, max_len: int = 300) -> None:
+    print(f"[sonar-watchdog] {sanitize_text(msg, max_len)}", flush=True)
 
 
 def find_system_bin(candidates: tuple[str, ...]) -> str:
@@ -158,6 +189,8 @@ def check_health(sock_path: str, timeout: float = 5.0) -> tuple[bool, str]:
             ready = bool(isinstance(data, dict) and data.get("ok") and isinstance(data.get("status"), dict) and data["status"].get("ready"))
             if not ready:
                 return False, f"not ready: {sanitize_text(text)}"
+            LAST_STATUS.clear()
+            LAST_STATUS.update(data["status"])
             return True, "ok"
         finally:
             conn.close()
@@ -273,6 +306,310 @@ def cleanup_detached_orphans(
     return killed
 
 
+def _num(value, default: float = 0.0) -> float:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _past(value, now: float) -> float:
+    """Timestamp from the state file; a value in the future (clock jump, tampering) counts as 0."""
+    number = _num(value)
+    return number if 0 <= number <= now else 0.0
+
+
+def load_json(path: str | None) -> dict:
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(path: str, state: dict) -> None:
+    os.makedirs(os.path.dirname(path) or ".", mode=0o700, exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.{os.urandom(6).hex()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh, indent=2)
+            fh.write("\n")
+        os.replace(tmp, path)
+    except OSError:
+        # Disk full: do not leave one partial file per run behind.
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def load_state(path: str, fallback: str | None) -> dict:
+    """Read the state. The fallback wins when it is at least as recent (primary was not writable)."""
+    primary = load_json(path)
+    other = load_json(fallback)
+    return other if other and _num(other.get("checkedAt")) >= _num(primary.get("checkedAt")) else primary
+
+
+def store_state(path: str, fallback: str | None, state: dict) -> str:
+    """Write the state. Returns "primary", "fallback" or "none" (nowhere writable)."""
+    try:
+        save_state(path, state)
+        if fallback:
+            try:
+                os.remove(fallback)
+            except OSError:
+                pass
+        return "primary"
+    except OSError as exc:
+        log(f"cannot write state {path}: {exc}")
+    if fallback:
+        try:
+            save_state(fallback, state)
+            return "fallback"
+        except OSError as exc:
+            log(f"cannot write fallback state {fallback}: {exc}")
+    return "none"
+
+
+def message_dirs() -> list:
+    """Places for the message file. /tmp is often not writable on a full disk; a RAM file system is."""
+    env = os.environ.get("SONAR_WATCHDOG_MSG_DIRS")
+    if env:
+        return [d for d in env.split(":") if d]
+    return [None, os.path.dirname(DEFAULT_FALLBACK_STATE), "/dev/shm"]
+
+
+def resolve_notify_command(config_path: str) -> list | None:
+    """Return the validated notify command, or None when notifications are not configured.
+
+    The config ({"notify_cmd": ["/abs/path/to/script", "RECIPIENT", "{file}"]}) is executed by the
+    watchdog, usually as root. It is therefore loaded with the same trust check as the main config,
+    and the executable must be an absolute, symlink-free path to a regular file. The file and every
+    directory above it must be owned by a trusted UID and must not be group/world-writable, so that
+    nobody else can swap the file between this check and the execution. The command runs without a shell.
+    """
+    try:
+        cmd = load_trusted_config(config_path).get("notify_cmd")
+    except FileNotFoundError:
+        return None
+    except (PermissionError, ValueError, OSError) as exc:
+        log(f"notify config rejected: {exc}")
+        return None
+    if cmd is None:
+        return None
+    if not (isinstance(cmd, list) and cmd and all(isinstance(c, str) and c and not CONTROL_CHAR_RE.search(c) for c in cmd)):
+        log(f"notify_cmd in {config_path} must be a non-empty list of strings")
+        return None
+    exe = cmd[0]
+    reason = untrusted_executable_reason(exe)
+    if reason:
+        log(f"notify_cmd executable rejected ({reason}): {exe}")
+        return None
+    return cmd
+
+
+def untrusted_executable_reason(exe: str) -> str | None:
+    """Return why `exe` must not be executed by the watchdog, or None when it is trusted."""
+    if not os.path.isabs(exe) or "{file}" in exe:
+        return "absolute path required"
+    try:
+        if os.path.realpath(exe) != os.path.normpath(exe):
+            return "path contains a symlink"
+        st = os.lstat(exe)
+    except OSError as exc:
+        return f"not usable: {exc}"
+    my_uid = os.getuid()
+    allowed_uids = (0,) if my_uid == 0 else (0, my_uid)
+    if not stat.S_ISREG(st.st_mode) or st.st_uid not in allowed_uids or (st.st_mode & 0o022) != 0:
+        return "regular file with trusted owner required, not group/world-writable"
+    parent = os.path.dirname(exe)
+    while True:
+        try:
+            pst = os.lstat(parent)
+        except OSError as exc:
+            return f"parent directory not usable: {exc}"
+        if not stat.S_ISDIR(pst.st_mode) or pst.st_uid not in allowed_uids or (pst.st_mode & 0o022) != 0:
+            return f"parent directory {parent} must have a trusted owner and must not be group/world-writable"
+        if parent == os.path.dirname(parent):
+            return None
+        parent = os.path.dirname(parent)
+
+
+def notify(config_path: str, text: str) -> bool:
+    """Send one message through the configured command ({file} = path of a text file)."""
+    cmd = resolve_notify_command(config_path)
+    if not cmd:
+        log(f"no usable notify_cmd in {config_path}; message not sent")
+        return False
+    import tempfile
+    last_error = None
+    for base in message_dirs():
+        try:
+            if base:
+                os.makedirs(base, mode=0o700, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=base) as tmp:
+                msg_file = os.path.join(tmp, "text.txt")
+                with open(msg_file, "w", encoding="utf-8") as fh:
+                    fh.write(text)
+                # The placeholder is replaced in the arguments only, never in the executable path.
+                argv = [cmd[0]] + [c.replace("{file}", msg_file) for c in cmd[1:]]
+                try:
+                    # The output of the command is not used: do not capture or decode it.
+                    res = subprocess.run(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                         stderr=subprocess.DEVNULL, timeout=NOTIFY_TIMEOUT, check=False)
+                except Exception as exc:  # noqa: BLE001 - a notification must never crash the watchdog
+                    log(f"notify failed: {type(exc).__name__}: {exc}")
+                    return False
+            if res.returncode != 0:
+                log(f"notify failed with exit {res.returncode}")
+            return res.returncode == 0
+        except OSError as exc:
+            # Message file cannot be created here (disk full, read-only): try the next place.
+            last_error = exc
+    log(f"notify failed: no writable place for the message file: {last_error}")
+    return False
+
+
+def periodic_notice(state: dict, key: str, text: str, now: float, notify_config: str, store) -> None:
+    """Send a side notice at most once per 24 h.
+
+    After a failed attempt the next one follows after RETRY_SECONDS at the earliest. After MAX_ATTEMPTS
+    failed attempts the notice counts as sent (a command that delivers and still reports an error
+    would otherwise produce 48 messages per day). Without writable state: only inside the time window.
+    """
+    if now - _past(state.get(key + "At"), now) < REMINDER_SECONDS:
+        return
+    if now - _past(state.get(key + "AttemptAt"), now) < RETRY_SECONDS:
+        return
+    state[key + "AttemptAt"] = now
+    state[key + "Attempts"] = int(_num(state.get(key + "Attempts"))) + 1
+    if store(state) == "none":
+        if (now % STATELESS_SLOT) < STATELESS_WINDOW:
+            log(text)
+            notify(notify_config, text)
+        return
+    log(text)
+    if notify(notify_config, text) or state[key + "Attempts"] >= MAX_ATTEMPTS:
+        state[key + "At"] = now
+        state.pop(key + "AttemptAt", None)
+        state.pop(key + "Attempts", None)
+        store(state)
+
+
+def evaluate_freshness(state: dict, freshness: dict | None, now: float) -> tuple[dict, str | None]:
+    """State machine ok <-> stale. Returns (new state, message or None).
+
+    - Change to "stale" after 2 stale runs in a row: exactly 1 alert.
+    - Change to "ok" after 2 good runs in a row: exactly 1 all-clear.
+    - In between at most 1 reminder per 24 h.
+    - Unknown state (no freshness field, older server, freshness.error): no change, no message.
+    - After a failed notification the next attempt follows after RETRY_SECONDS (no notification loop).
+    The message carries the freshness summary reported by the service, with control characters removed.
+    """
+    st = dict(state or {})
+    if st.get("freshness") not in ("ok", "stale"):
+        st["freshness"] = "ok"
+    st["staleRuns"] = int(_num(st.get("staleRuns")))
+    st["okRuns"] = int(_num(st.get("okRuns")))
+    st.pop("pending", None)
+    if not isinstance(freshness, dict) or "stale" not in freshness or freshness.get("error"):
+        return st, None
+    may_send = now - _past(st.get("lastAttemptAt"), now) >= RETRY_SECONDS
+    if freshness.get("stale"):
+        st["staleRuns"] += 1
+        st["okRuns"] = 0
+        summary = sanitize_text(str(freshness.get("summary") or "Search index is stale."), 600)
+        if st["freshness"] == "ok" and st["staleRuns"] >= STALE_CONFIRM_RUNS and may_send:
+            st["pending"] = {"to": "stale", "at": now}
+            return st, ("Sonar: search index is stale\n" + summary +
+                        "\nNew notes and entries are missing from search.")
+        if st["freshness"] == "stale" and now - _past(st.get("lastAlertAt"), now) >= REMINDER_SECONDS and may_send:
+            st["pending"] = {"to": "stale", "at": now}
+            return st, "Sonar: search index is still stale\n" + summary
+        return st, None
+    st["okRuns"] += 1
+    st["staleRuns"] = 0
+    if st["freshness"] == "stale" and st["okRuns"] >= OK_CONFIRM_RUNS and may_send:
+        st["pending"] = {"to": "ok", "at": now}
+        return st, "Sonar: search index is current again"
+    return st, None
+
+
+def run_freshness(state_path: str, notify_config: str, now: float | None = None,
+                  fallback_path: str | None = None) -> None:
+    now = time.time() if now is None else now
+    freshness = LAST_STATUS.get("freshness") if isinstance(LAST_STATUS.get("freshness"), dict) else None
+    new_state, message = evaluate_freshness(load_state(state_path, fallback_path), freshness, now)
+    new_state["checkedAt"] = now
+    pending = new_state.pop("pending", None)
+
+    def store(state: dict) -> str:
+        return store_state(state_path, fallback_path, state)
+
+    if message and pending:
+        # Record the attempt BEFORE sending: if the run is killed, or the command reports an error
+        # although the message arrived, the next attempt follows after RETRY_SECONDS.
+        new_state["lastAttemptAt"] = now
+        new_state["attempts"] = int(_num(new_state.get("attempts"))) + 1
+    where = store(new_state)
+
+    if where == "none":
+        # No writable state: the state machine cannot count runs. Without a special path there would
+        # never be an alert, with unbounded sending there would be one per run. So: 1 window per 6 h.
+        if (now % STATELESS_SLOT) < STATELESS_WINDOW:
+            text = (f"Sonar watchdog: state file not writable\n{state_path}: disk full or wrong "
+                    "permissions. Without it the watchdog cannot count runs.")
+            if isinstance(freshness, dict) and freshness.get("stale"):
+                text += "\nSearch index is stale\n" + sanitize_text(str(freshness.get("summary") or ""), 600)
+            log(text, 800)
+            notify(notify_config, text)
+        return
+
+    if message and pending:
+        # Whole message into the journal (it contains the freshness summary of the service).
+        log(message, 800)
+        # A state that flips back and forth must not flood the channel: cap the change messages per 24 h.
+        recent = [t for t in (new_state.get("sentAt") or []) if isinstance(t, (int, float)) and 0 <= now - t < 24 * 3600]
+        if len(recent) >= MAX_CHANGE_MESSAGES_PER_DAY:
+            log(f"more than {MAX_CHANGE_MESSAGES_PER_DAY} change messages in 24 h; this one goes to the journal only")
+            sent = True
+        else:
+            sent = notify(notify_config, message)
+            if sent:
+                recent.append(now)
+        new_state["sentAt"] = recent
+        if sent or new_state["attempts"] >= MAX_ATTEMPTS:
+            if not sent:
+                log(f"notification not confirmed after {new_state['attempts']} attempt(s); state change committed")
+            new_state["freshness"] = pending["to"]
+            new_state["lastAlertAt"] = pending["at"]
+            new_state["staleRuns"] = 0
+            new_state["okRuns"] = 0
+            new_state.pop("lastAttemptAt", None)
+            new_state.pop("attempts", None)
+        store(new_state)
+
+    if where == "fallback":
+        periodic_notice(new_state, "stateErrorAlert",
+                        f"Sonar watchdog: state file not writable\n{state_path}: disk full or wrong "
+                        f"permissions. The watchdog uses the fallback {fallback_path}.",
+                        now, notify_config, store)
+
+    # Warnings that do not make the index stale (e.g. cache prune keeps failing).
+    warnings = freshness.get("warnings") if isinstance(freshness, dict) else None
+    if isinstance(warnings, list) and warnings:
+        texts = [sanitize_text(str(w.get("text") or w.get("code") or ""), 300) for w in warnings if isinstance(w, dict)]
+        if texts:
+            periodic_notice(new_state, "warnAlert", "Sonar: maintenance is failing\n" + "\n".join(texts),
+                            now, notify_config, store)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--socket", help="Override Unix socket path")
@@ -289,6 +626,14 @@ def main() -> int:
         help="Optional absolute command prefix for detached PID-1 orphan cleanup (repeatable)",
     )
     parser.add_argument("--check-only", action="store_true", help="Probe /health only; do not restart or kill")
+    parser.add_argument("--freshness-only", action="store_true",
+                        help="Probe /health and run the freshness state machine; no restart, no orphan cleanup")
+    parser.add_argument("--state", default=os.environ.get("SONAR_WATCHDOG_STATE") or DEFAULT_STATE,
+                        help="State file of the freshness state machine")
+    parser.add_argument("--fallback-state", default=os.environ.get("SONAR_WATCHDOG_FALLBACK_STATE") or DEFAULT_FALLBACK_STATE,
+                        help="Second state location (RAM file system), used when --state is not writable")
+    parser.add_argument("--notify-config", default=os.environ.get("SONAR_WATCHDOG_CONFIG") or DEFAULT_NOTIFY_CONFIG,
+                        help="Trusted JSON file with notify_cmd; without it alerts go to the journal only")
     args = parser.parse_args()
 
     try:
@@ -310,10 +655,22 @@ def main() -> int:
             log(f"unhealthy ({detail})")
         return 0 if ok else 1
 
+    def freshness() -> None:
+        run_freshness(args.state, args.notify_config, fallback_path=args.fallback_state)
+
+    if args.freshness_only:
+        ok, detail = check_health(sock_path, timeout=5.0)
+        if not ok:
+            log(f"unhealthy ({detail})")
+            return 1
+        freshness()
+        return 0
+
     cleanup_detached_orphans(patterns, orphan_uid=orphan_uid)
 
     ok, detail = check_health(sock_path, timeout=5.0)
     if ok:
+        freshness()
         return 0
 
     log(f"probe 1 failed ({detail}); retrying in 5s")
@@ -321,6 +678,7 @@ def main() -> int:
     ok, detail = check_health(sock_path, timeout=5.0)
     if ok:
         log("probe 2 recovered without restart")
+        freshness()
         return 0
 
     log(f"probe 2 failed ({detail}); restarting {service}")
@@ -336,6 +694,12 @@ def main() -> int:
             return 0
 
     log(f"ERROR: {service} still unhealthy after restart ({detail})")
+    # The service stays down: 1 message per 24 h (same state store, own key).
+    now = time.time()
+    state = load_state(args.state, args.fallback_state)
+    state["checkedAt"] = now
+    periodic_notice(state, "downAlert", f"Sonar: service {service} does not answer after a restart",
+                    now, args.notify_config, lambda st: store_state(args.state, args.fallback_state, st))
     return 1
 
 
