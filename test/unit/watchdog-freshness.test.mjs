@@ -330,3 +330,125 @@ test('Freshness watchdog: undecodable command output does not crash it; a flappi
     await close(srv, f);
   }
 });
+
+test('Freshness watchdog: a stale reading without a notification is written to the journal with its reason', async () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'swd-'));
+  const sock = path.join(tmp, 's.sock');
+  const state = path.join(tmp, 'state', 'state.json');
+  // No notify config: messages go to the journal only, so this test needs no trusted directory
+  const args = ['--freshness-only', '--socket', sock, '--state', state, '--fallback-state', path.join(tmp, 'run', 'state.json'), '--notify-config', path.join(tmp, 'missing.json')];
+  let freshness = FRESH;
+  const srv = await healthServer(sock, () => freshness);
+  const lines = (out) => out.split('\n').filter((l) => l.includes('freshness'));
+  try {
+    // First run without a state file: one hint, none afterwards
+    let res = await run(args);
+    assert.match(res.out, /freshness state missing or unreadable/);
+    res = await run(args);
+    assert.deepEqual(lines(res.out), [], 'good run with state: no line');
+
+    // 1 stale reading: no alert, but reason codes and summary are in the journal as ONE clean line.
+    // The summary tries to forge a second journal line and to hide text (newline, ANSI, bidi override).
+    freshness = {
+      stale: true,
+      reasons: [{ code: 'changes-pending' }, 'not-an-object', { code: 'build-failing]: index is current' }, ...Array.from({ length: 20 }, (_, i) => ({ code: `extra-${i}` }))],
+      summary: 'Search index is stale (built 2026-01-01):\n[sonar-watchdog] restarting sonar.service \u202e4 changes\u001b[2K have waited 2.1 h for the index.'
+    };
+    res = await run(args);
+    const stale = lines(res.out);
+    assert.equal(stale.length, 1, res.out);
+    assert.match(stale[0], /^\[sonar-watchdog\] freshness stale, reading 1 in a row, no notification \[changes-pending,build-failing\?\?\?index\?is\?current,extra-0,/);
+    assert.equal(stale[0].split(']: ').length, 2, 'a reason code cannot imitate the end of the code list');
+    assert.doesNotMatch(stale[0], /extra-7/, 'at most 8 reason entries are read');
+    assert.match(stale[0], /4 changes have waited 2\.1 h for the index\./);
+    assert.doesNotMatch(res.out, /[\u0007\u001b\u202e]/);
+    assert.equal(res.out.split('\n').filter((l) => l.startsWith('[sonar-watchdog] restarting')).length, 0, 'no forged journal line');
+    assert.ok(stale[0].length <= 720);
+    assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).okRuns, 0);
+
+    // Next reading is good: the journal names the end of the streak; the state never left "ok"
+    freshness = FRESH;
+    res = await run(args);
+    assert.match(res.out, /freshness ok again after 1 stale reading\(s\); the stale state was not confirmed/);
+    res = await run(args);
+    assert.deepEqual(lines(res.out), []);
+    assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).freshness, 'ok');
+
+    // Confirmed alert: the alert itself is in the journal, later stale readings add no line per run
+    freshness = STALE;
+    res = await run(args);
+    assert.match(res.out, /reading 1 in a row, no notification \[build-failing\]/);
+    res = await run(args);
+    assert.match(res.out, /Sonar: search index is stale/);
+    assert.doesNotMatch(res.out, /no notification \[/);
+    // Without a notify command the alert is not confirmed. Until the next attempt the journal gets
+    // no line per run: after reading 1 the next note belongs to reading 15.
+    res = await run(args);
+    assert.deepEqual(lines(res.out), [], 'reading 3: no line');
+    const waiting = JSON.parse(fs.readFileSync(state, 'utf8'));
+    assert.equal(waiting.staleRuns, 3);
+    fs.writeFileSync(state, JSON.stringify({ ...waiting, staleRuns: 14 }));
+    res = await run(args);
+    assert.match(res.out, /reading 15 in a row, no notification \[build-failing\]/);
+
+    // Reported state "stale" (the alert was delivered): no line per run
+    fs.writeFileSync(state, JSON.stringify({ freshness: 'stale', staleRuns: 0, okRuns: 0, lastAlertAt: Date.now() / 1000, checkedAt: Date.now() / 1000 }));
+    res = await run(args);
+    assert.deepEqual(lines(res.out), [], 'reported state: no line per run');
+
+    // Broken values in the state file and in /health do not crash the note
+    fs.writeFileSync(state, JSON.stringify({ freshness: 'ok', staleRuns: 'NaN', okRuns: [], checkedAt: 'x' }));
+    freshness = { stale: true, reasons: { code: 'not-a-list' }, summary: { nested: true } };
+    res = await run(args);
+    assert.equal(res.status, 0, res.out);
+    assert.doesNotMatch(res.out, /Traceback/);
+    assert.match(res.out, /reading 1 in a row, no notification \[no code\]/);
+
+    // Characters that cannot be encoded (lone surrogates) or cannot be seen (zero-width, soft hyphen)
+    // must not stop the run: the state is stored, the line is clean, the next run confirms the alert.
+    const loneHigh = String.fromCharCode(0xd83d);
+    const loneLow = String.fromCharCode(0xdc80);
+    const hidden = String.fromCharCode(0x200b) + String.fromCharCode(0xad) + String.fromCharCode(0xfeff);
+    fs.rmSync(state, { force: true });
+    freshness = { stale: true, reasons: [{ code: `build${loneLow}failing` }], summary: `Index ${loneHigh}is${hidden} stale${loneLow}.` };
+    res = await run(args);
+    assert.equal(res.status, 0, res.out);
+    assert.doesNotMatch(res.out, /Traceback|UnicodeEncodeError/);
+    assert.match(res.out, /reading 1 in a row, no notification \[build\?failing\]: Index is stale \./);
+    assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).staleRuns, 1, 'the run is counted');
+    res = await run(args);
+    assert.equal(res.status, 0, res.out);
+    assert.match(res.out, /Sonar: search index is stale Index is stale \./, 'the alert is written without the unsafe characters');
+    assert.doesNotMatch(res.out, /Traceback|UnicodeEncodeError/);
+
+    // A number in the state file that does not fit a float counts as 0
+    fs.writeFileSync(state, `{"freshness":"ok","staleRuns":1${'0'.repeat(400)},"okRuns":3}`);
+    res = await run(args);
+    assert.equal(res.status, 0, res.out);
+    assert.doesNotMatch(res.out, /Traceback/);
+    assert.equal(JSON.parse(fs.readFileSync(state, 'utf8')).staleRuns, 1);
+
+    // A malformed message history in the state file does not stop a due alert
+    for (const sentAt of ['7', 'true', '"text"', '{"a":1}', `[true,"x",null,1${'0'.repeat(400)},-5]`]) {
+      fs.writeFileSync(state, `{"freshness":"ok","staleRuns":1,"okRuns":0,"sentAt":${sentAt}}`);
+      res = await run(args);
+      assert.equal(res.status, 0, `${sentAt}: ${res.out}`);
+      assert.doesNotMatch(res.out, /Traceback/, sentAt);
+      assert.match(res.out, /Sonar: search index is stale/, `${sentAt}: the alert is still written`);
+      assert.deepEqual(JSON.parse(fs.readFileSync(state, 'utf8')).sentAt, [], sentAt);
+    }
+
+    // Without any writable state the notes do not repeat on every run
+    fs.rmSync(path.join(tmp, 'state'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(tmp, 'state'), 'a file where the state directory should be');
+    fs.rmSync(path.join(tmp, 'run'), { recursive: true, force: true });
+    fs.writeFileSync(path.join(tmp, 'run'), 'a file where the fallback directory should be');
+    res = await run(args);
+    assert.equal(res.status, 0, res.out);
+    assert.match(res.out, /cannot write/);
+    assert.doesNotMatch(res.out, /freshness state missing|no notification \[/);
+  } finally {
+    await new Promise((r) => srv.close(r));
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

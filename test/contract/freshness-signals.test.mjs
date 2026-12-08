@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { CanonicalStore } from '../../core/store/canonical.mjs';
 import { buildIndexGeneration, pruneEmbedCache } from '../../ingest/builder.mjs';
@@ -470,5 +471,42 @@ test('An untrusted file with the same key neither gets the pin nor cancels the p
     engine.close();
   } finally {
     t.cleanup();
+  }
+});
+
+test('Real process: a run killed with SIGKILL is recorded as aborted by the next start; old status files stay untouched', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sonar-bs-'));
+  const iso = (ms) => new Date(ms).toISOString();
+  const M = 60 * 1000;
+  try {
+    // A child records its start like reindex.mjs does and is then killed without an end record
+    const modUrl = new URL('../../core/build-status.mjs', import.meta.url).href;
+    const child = spawnSync(process.execPath, ['--input-type=module', '-e',
+      `import { recordBuildStart } from ${JSON.stringify(modUrl)}; recordBuildStart(process.argv[1]); process.kill(process.pid, 'SIGKILL');`,
+      dir], { encoding: 'utf8', timeout: 30000 });
+    assert.equal(child.signal, 'SIGKILL');
+    const before = readBuildStatus(dir);
+    assert.equal(before.lastStartPid, child.pid);
+    assert.equal(before.lastRunAt, undefined);
+
+    let st = recordBuildStart(dir);                 // next run, real process check
+    assert.equal(st.lastStatus, 'aborted');
+    assert.equal(st.consecutiveFailures, 1);
+    assert.equal(st.lastStartPid, process.pid);
+
+    // The end record keeps the process id; a finished run is no abort for the next start
+    st = recordBuildRun(dir, { outcome: 'ok', result: { generation: 'gen-a' }, startedAt: Date.now() - 10 });
+    assert.equal(st.lastStartPid, process.pid);
+    assert.equal(st.consecutiveFailures, 0);
+
+    // Status file written before the process id existed (a run of an older version during an upgrade):
+    // it looks unfinished, but without a process id there is no abort record
+    fs.writeFileSync(path.join(dir, 'build-status.json'), JSON.stringify({ version: 1, lastStartAt: iso(90 * M), lastRunAt: iso(86 * M), lastStatus: 'ok', consecutiveFailures: 0 }));
+    st = recordBuildStart(dir, { now: 95 * M, pid: 301, isAlive: () => false });
+    assert.equal(st.consecutiveFailures, 0);
+    assert.equal(st.lastStatus, 'ok');
+    assert.equal(st.lastStartPid, 301);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
   }
 });
