@@ -19,6 +19,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 DEFAULT_SOCK = "/run/sonar/mcp.sock"
@@ -32,6 +33,7 @@ STALE_CONFIRM_RUNS = 2          # stale in 2 consecutive runs -> 1 alert
 OK_CONFIRM_RUNS = 2             # current again in 2 consecutive runs -> 1 all-clear
 REMINDER_SECONDS = 24 * 3600    # after that at most 1 reminder per 24 h
 MAX_ATTEMPTS = 3                # after 3 failed notifications the change counts as reported (no loop)
+NOTE_EVERY_RUNS = 15            # unconfirmed stale state: journal note for reading 1, then every 15th
 MAX_CHANGE_MESSAGES_PER_DAY = 6 # a flapping state sends at most 6 change messages per 24 h
 NOTIFY_TIMEOUT = 30             # seconds; the unit has TimeoutStartSec=180
 
@@ -56,19 +58,32 @@ MAX_HEALTH_BYTES = 65536
 SAFE_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$")
 SAFE_USER_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9._-]{0,31}$")
 SAFE_ORPHAN_PATTERN_RE = re.compile(r"^(?:python3(?:\.[0-9]+)?\s+)?/[A-Za-z0-9_./-]{4,255}$")
+REASON_CODE_UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 # C0/C1 control characters plus bidirectional overrides and isolates (they can disguise text in a message).
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 
 
+# Unicode categories that never belong in a journal line or a message: control and format characters
+# (zero-width, bidirectional marks), lone surrogates (they cannot be encoded as UTF-8), private use,
+# line and paragraph separators.
+UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
+
+
 def sanitize_text(raw: str, max_len: int = 160) -> str:
     cleaned = ANSI_ESCAPE_RE.sub("", str(raw or ""))
     cleaned = CONTROL_CHAR_RE.sub(" ", cleaned)
+    cleaned = "".join(" " if unicodedata.category(ch) in UNSAFE_CATEGORIES else ch for ch in cleaned)
     return " ".join(cleaned.split())[:max_len]
 
 
 def log(msg: str, max_len: int = 300) -> None:
-    print(f"[sonar-watchdog] {sanitize_text(msg, max_len)}", flush=True)
+    line = f"[sonar-watchdog] {sanitize_text(msg, max_len)}"
+    try:
+        print(line, flush=True)
+    except UnicodeError:
+        # stdout with a narrow encoding: a journal line must never stop the run
+        print(line.encode("ascii", "backslashreplace").decode("ascii"), flush=True)
 
 
 def find_system_bin(candidates: tuple[str, ...]) -> str:
@@ -309,7 +324,7 @@ def cleanup_detached_orphans(
 def _num(value, default: float = 0.0) -> float:
     try:
         number = float(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return number if math.isfinite(number) else default
 
@@ -541,11 +556,44 @@ def evaluate_freshness(state: dict, freshness: dict | None, now: float) -> tuple
     return st, None
 
 
+def freshness_note(prior: dict, new_state: dict, freshness: dict | None, message: str | None) -> str | None:
+    """Journal line for a reading that sends no notification.
+
+    The state machine reports "stale" only after STALE_CONFIRM_RUNS readings in a row. Without this
+    line a single stale reading leaves no trace except a restarted okRuns counter, and its reason
+    cannot be found afterwards. In the reported state "stale" there is no line per run: the alert is
+    already in the journal. While a stale state waits for its confirmation the line is written for
+    reading 1 and then for every NOTE_EVERY_RUNS-th reading, not for every run.
+    """
+    if message:
+        return None
+    if not isinstance(freshness, dict) or "stale" not in freshness or freshness.get("error"):
+        return None
+    if freshness.get("stale"):
+        if new_state.get("freshness") != "ok":
+            return None
+        reading = int(_num(new_state.get("staleRuns")))
+        if reading != 1 and reading % NOTE_EVERY_RUNS != 0:
+            return None
+        reasons = freshness.get("reasons") if isinstance(freshness.get("reasons"), list) else []
+        # A code is an identifier: any other character could imitate the layout of this line.
+        codes = [REASON_CODE_UNSAFE_RE.sub("?", str(r.get("code"))[:40])
+                 for r in reasons[:8] if isinstance(r, dict) and r.get("code")]
+        return (f"freshness stale, reading {reading} in a row, no notification "
+                f"[{','.join(codes) or 'no code'}]: {sanitize_text(str(freshness.get('summary') or ''), 500)}")
+    earlier = int(_num(prior.get("staleRuns")))
+    if earlier > 0 and prior.get("freshness") != "stale":
+        return f"freshness ok again after {earlier} stale reading(s); the stale state was not confirmed"
+    return None
+
+
 def run_freshness(state_path: str, notify_config: str, now: float | None = None,
                   fallback_path: str | None = None) -> None:
     now = time.time() if now is None else now
     freshness = LAST_STATUS.get("freshness") if isinstance(LAST_STATUS.get("freshness"), dict) else None
-    new_state, message = evaluate_freshness(load_state(state_path, fallback_path), freshness, now)
+    prior = load_state(state_path, fallback_path)
+    new_state, message = evaluate_freshness(prior, freshness, now)
+    note = freshness_note(prior, new_state, freshness, message)
     new_state["checkedAt"] = now
     pending = new_state.pop("pending", None)
 
@@ -558,6 +606,14 @@ def run_freshness(state_path: str, notify_config: str, now: float | None = None,
         new_state["lastAttemptAt"] = now
         new_state["attempts"] = int(_num(new_state.get("attempts"))) + 1
     where = store(new_state)
+
+    # Journal notes come after the state is stored: a problem with a line never costs a counted run.
+    # Without any writable state the lines below would repeat on every run; store_state reports that case.
+    if where != "none":
+        if not prior:
+            log("freshness state missing or unreadable; counters start at 0")
+        if note:
+            log(note, 700)
 
     if where == "none":
         # No writable state: the state machine cannot count runs. Without a special path there would
@@ -575,7 +631,10 @@ def run_freshness(state_path: str, notify_config: str, now: float | None = None,
         # Whole message into the journal (it contains the freshness summary of the service).
         log(message, 800)
         # A state that flips back and forth must not flood the channel: cap the change messages per 24 h.
-        recent = [t for t in (new_state.get("sentAt") or []) if isinstance(t, (int, float)) and 0 <= now - t < 24 * 3600]
+        # The history comes from the state file: accept only a list of plausible timestamps.
+        sent_at = new_state.get("sentAt") if isinstance(new_state.get("sentAt"), list) else []
+        stamps = (_past(t, now) for t in sent_at if isinstance(t, (int, float)) and not isinstance(t, bool))
+        recent = [t for t in stamps if t > 0 and now - t < 24 * 3600]
         if len(recent) >= MAX_CHANGE_MESSAGES_PER_DAY:
             log(f"more than {MAX_CHANGE_MESSAGES_PER_DAY} change messages in 24 h; this one goes to the journal only")
             sent = True
