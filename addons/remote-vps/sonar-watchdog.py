@@ -68,12 +68,27 @@ CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]")
 # (zero-width, bidirectional marks), lone surrogates (they cannot be encoded as UTF-8), private use,
 # line and paragraph separators.
 UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
+# Invisible characters outside those categories (combining grapheme joiner, fillers, variation
+# selectors, noncharacters, the tag and variation-selector block): they can hide data in a line.
+IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065),
+                    (0x3164, 0x3164), (0xFDD0, 0xFDEF), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+                    (0xE0000, 0xE0FFF))
+
+
+def _unsafe_char(ch: str) -> bool:
+    if unicodedata.category(ch) in UNSAFE_CATEGORIES:
+        return True
+    cp = ord(ch)
+    if (cp & 0xFFFE) == 0xFFFE:  # the last two code points of every plane are noncharacters
+        return True
+    return cp >= 0x034F and any(lo <= cp <= hi for lo, hi in IGNORABLE_RANGES)
 
 
 def sanitize_text(raw: str, max_len: int = 160) -> str:
-    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or ""))
+    # Cut first: the cleaning below runs per character.
+    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or "")[:max_len * 16])
     cleaned = CONTROL_CHAR_RE.sub(" ", cleaned)
-    cleaned = "".join(" " if unicodedata.category(ch) in UNSAFE_CATEGORIES else ch for ch in cleaned)
+    cleaned = "".join(" " if _unsafe_char(ch) else ch for ch in cleaned)
     return " ".join(cleaned.split())[:max_len]
 
 

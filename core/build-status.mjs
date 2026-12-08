@@ -63,11 +63,40 @@ function pidAlive(pid) {
   }
 }
 
+// Characters that never belong in text for agents, terminals or logs: control and format characters
+// (C0/C1, zero-width and bidirectional marks), lone surrogates, private use, line and paragraph separators,
+// and other invisible characters (variation selectors, fillers, noncharacters).
+const CSI_SEQUENCE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+const UNSAFE_CHARS_RE = /[\p{Cc}\p{Cf}\p{Cs}\p{Co}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}\p{Noncharacter_Code_Point}]/gu;
+
 // Text from the status file reaches agents through `summary`, `warning` and `guidance`:
-// strip control characters and cap the length when reading it back.
+// strip unsafe characters and cap the length when reading it back.
 function clean(value, maxLen = 120) {
-  if (value === null || value === undefined) return null;
-  return String(value).replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, ' ').slice(0, maxLen);
+  // Text only: a value of another type in the status file is not shown.
+  const raw = typeof value === 'string' ? value : (typeof value === 'number' ? String(value) : null);
+  if (raw === null) return null;
+  return raw.slice(0, maxLen * 16).replace(CSI_SEQUENCE_RE, '').replace(UNSAFE_CHARS_RE, ' ').slice(0, maxLen).replace(/\p{Cs}$/u, '');
+}
+
+// A number from the status file: other types never reach Number(), which throws for some objects.
+function num(value) {
+  return typeof value === 'number' ? value : (typeof value === 'string' ? Number(value) : NaN);
+}
+
+// A timestamp from the status file is shown only in its normal form.
+function isoOrNull(value) {
+  const t = typeof value === 'string' ? Date.parse(value) : NaN;
+  return Number.isFinite(t) ? new Date(t).toISOString() : null;
+}
+
+// Durations per phase: short alphabetic names with finite numbers only.
+function cleanPhaseMs(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null;
+  const out = {};
+  for (const [name, ms] of Object.entries(value).slice(0, 16)) {
+    if (/^[A-Za-z]{1,24}$/.test(name) && typeof ms === 'number' && Number.isFinite(ms)) out[name] = ms;
+  }
+  return Object.keys(out).length ? out : null;
 }
 
 /**
@@ -83,10 +112,10 @@ export function recordBuildStart(indexRoot, { now = Date.now(), pid = process.pi
   const startMs = prev.lastStartAt ? Date.parse(prev.lastStartAt) : NaN;
   const endMs = prev.lastRunAt ? Date.parse(prev.lastRunAt) : NaN;
   const unfinished = Number.isFinite(startMs) && (!Number.isFinite(endMs) || startMs > endMs);
-  const prevPid = Number(prev.lastStartPid);
+  const prevPid = num(prev.lastStartPid);
   if (unfinished && Number.isInteger(prevPid) && prevPid > 0 && prevPid !== pid) {
     if (isAlive(prevPid)) return prev;
-    const failures = (Number(prev.consecutiveFailures) || 0) + 1;
+    const failures = (num(prev.consecutiveFailures) || 0) + 1;
     return writeStatus(indexRoot, {
       ...prev,
       version: BUILD_STATUS_VERSION,
@@ -103,7 +132,7 @@ export function recordBuildStart(indexRoot, { now = Date.now(), pid = process.pi
 
 function sanitizeError(err) {
   const code = String(err?.code || err?.name || 'Error').slice(0, 80);
-  const message = String(err?.message || err || '').replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 300);
+  const message = String(err?.message || err || '').slice(0, 4800).replace(CSI_SEQUENCE_RE, '').replace(UNSAFE_CHARS_RE, ' ').slice(0, 300).replace(/\p{Cs}$/u, '');
   return { code, message };
 }
 
@@ -124,13 +153,13 @@ export function recordBuildRun(indexRoot, { outcome, result = null, error = null
     lastSuccessAt: prev.lastSuccessAt || null,
     lastSuccessStartAt: prev.lastSuccessStartAt || null,
     lastBuildAt: prev.lastBuildAt || null,
-    consecutiveFailures: Number(prev.consecutiveFailures) || 0,
+    consecutiveFailures: num(prev.consecutiveFailures) || 0,
     firstFailureAt: prev.firstFailureAt || null,
     lastError: prev.lastError || null,
     generation: prev.generation || null,
     canonicalSeq: prev.canonicalSeq ?? null,
     prune: prev.prune || null,
-    consecutivePruneFailures: Number(prev.consecutivePruneFailures) || 0,
+    consecutivePruneFailures: num(prev.consecutivePruneFailures) || 0,
     lastBuildMs: prev.lastBuildMs ?? null,
     phaseMs: prev.phaseMs || null
   };
@@ -207,7 +236,7 @@ export function computeFreshness({ buildStatus = null, builtAt = null, indexedSe
   const running = sinceStart !== null && (sinceEnd === null || sinceStart < sinceEnd);
   const builderSilenceSeconds = [sinceEnd, sinceStart].filter((v) => v !== null).reduce((a, b) => Math.min(a, b), Infinity);
   const sinceSuccess = buildStatus ? ageSeconds(buildStatus.lastSuccessAt, now) : null;
-  const consecutiveFailures = Number(buildStatus?.consecutiveFailures) || 0;
+  const consecutiveFailures = num(buildStatus?.consecutiveFailures) || 0;
   const pendingChanges = pending ? Math.max(0, Number(pending.pendingCount) || 0) : 0;
   const oldestPendingAgeSeconds = pending?.oldestPendingTs
     ? Math.max(0, Math.round((now - Number(pending.oldestPendingTs)) / 1000))
@@ -221,7 +250,7 @@ export function computeFreshness({ buildStatus = null, builtAt = null, indexedSe
       text: `build-status.json is missing or unreadable although the server has been up for ${fmtDuration(serverUptimeSeconds)} (the index unit does not start or does not write a status).`
     });
   }
-  const consecutivePruneFailures = Number(buildStatus?.consecutivePruneFailures) || 0;
+  const consecutivePruneFailures = num(buildStatus?.consecutivePruneFailures) || 0;
   if (consecutivePruneFailures >= th.maxPruneFailures) {
     warnings.push({
       code: 'prune-failing',
@@ -264,7 +293,7 @@ export function computeFreshness({ buildStatus = null, builtAt = null, indexedSe
   // finding. The index is stale only when a successful run started AFTER the change and the change is
   // still missing. Stopped, hanging and failing runs are reported by the other reasons.
   const successStartMs = buildStatus?.lastSuccessStartAt ? Date.parse(buildStatus.lastSuccessStartAt) : NaN;
-  const lastBuildSeconds = Math.min(Math.max(0, Number(buildStatus?.lastBuildMs) || 0) / 1000, th.maxBuildRunSeconds);
+  const lastBuildSeconds = Math.min(Math.max(0, num(buildStatus?.lastBuildMs) || 0) / 1000, th.maxBuildRunSeconds);
   const pendingMissed = Number.isFinite(successStartMs)
     ? Number(pending?.oldestPendingTs) < successStartMs
     // Status file without the start time of the successful run (written by an older version):
@@ -285,7 +314,7 @@ export function computeFreshness({ buildStatus = null, builtAt = null, indexedSe
     summary: stale
       ? `Search index is stale (built ${clean(builtAt, 40) || 'unknown'}): ${reasons.map((r) => r.text).join(' ')}`
       : null,
-    indexBuiltAt: builtAt,
+    indexBuiltAt: isoOrNull(builtAt),
     indexAgeSeconds,
     indexedSeq: Number(indexedSeq) || 0,
     canonicalSeq: pending ? Number(pending.maxSeq) || 0 : null,
@@ -293,24 +322,24 @@ export function computeFreshness({ buildStatus = null, builtAt = null, indexedSe
     oldestPendingAgeSeconds,
     build: buildStatus
       ? {
-          lastStartAt: buildStatus.lastStartAt || null,
+          lastStartAt: isoOrNull(buildStatus.lastStartAt),
           running,
-          lastRunAt: buildStatus.lastRunAt || null,
+          lastRunAt: isoOrNull(buildStatus.lastRunAt),
           lastStatus: clean(buildStatus.lastStatus, 20),
-          lastSuccessAt: buildStatus.lastSuccessAt || null,
-          lastSuccessStartAt: buildStatus.lastSuccessStartAt || null,
-          lastBuildAt: buildStatus.lastBuildAt || null,
+          lastSuccessAt: isoOrNull(buildStatus.lastSuccessAt),
+          lastSuccessStartAt: isoOrNull(buildStatus.lastSuccessStartAt),
+          lastBuildAt: isoOrNull(buildStatus.lastBuildAt),
           consecutiveFailures,
-          firstFailureAt: buildStatus.firstFailureAt || null,
+          firstFailureAt: isoOrNull(buildStatus.firstFailureAt),
           lastError: buildStatus.lastError
             ? { code: clean(buildStatus.lastError.code, 80), message: clean(buildStatus.lastError.message, 300) }
             : null,
           prune: buildStatus.prune
-            ? { status: clean(buildStatus.prune.status, 20), pruned: Number(buildStatus.prune.pruned) || 0, ...(buildStatus.prune.error ? { error: clean(buildStatus.prune.error, 200) } : {}) }
+            ? { status: clean(buildStatus.prune.status, 20), pruned: num(buildStatus.prune.pruned) || 0, ...(buildStatus.prune.error ? { error: clean(buildStatus.prune.error, 200) } : {}) }
             : null,
           consecutivePruneFailures,
-          lastBuildMs: buildStatus.lastBuildMs ?? null,
-          phaseMs: buildStatus.phaseMs || null
+          lastBuildMs: typeof buildStatus.lastBuildMs === 'number' && Number.isFinite(buildStatus.lastBuildMs) ? buildStatus.lastBuildMs : null,
+          phaseMs: cleanPhaseMs(buildStatus.phaseMs)
         }
       : null
   };

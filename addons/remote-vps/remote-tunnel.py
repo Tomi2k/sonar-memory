@@ -26,6 +26,7 @@ import sys
 import tempfile
 import threading
 import time
+import unicodedata
 from pathlib import Path
 
 DEFAULT_STATE_DIR = Path.home() / ".local" / "state" / "sonar"
@@ -46,6 +47,24 @@ SAFE_SSH_DEST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._@:-]{0,254}$")
 SAFE_SSH_USER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SAFE_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9.:-]{0,254}$")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Unicode categories that never belong in a printed line: control and format characters (C1 controls,
+# zero-width and bidirectional marks), lone surrogates (they cannot be encoded as UTF-8), private use,
+# line and paragraph separators.
+UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
+# Invisible characters outside those categories (combining grapheme joiner, fillers, variation
+# selectors, noncharacters, the tag and variation-selector block): they can hide data in a line.
+IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065),
+                    (0x3164, 0x3164), (0xFDD0, 0xFDEF), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+                    (0xE0000, 0xE0FFF))
+
+
+def _unsafe_char(ch: str) -> bool:
+    if unicodedata.category(ch) in UNSAFE_CATEGORIES:
+        return True
+    cp = ord(ch)
+    if (cp & 0xFFFE) == 0xFFFE:  # the last two code points of every plane are noncharacters
+        return True
+    return cp >= 0x034F and any(lo <= cp <= hi for lo, hi in IGNORABLE_RANGES)
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 ALLOWED_SSH_FLAGS = {"-i", "-p", "-J", "-l", "-4", "-6"}
 
@@ -57,9 +76,11 @@ log_lock = threading.Lock()
 
 
 def sanitize_log_text(raw: str, limit: int = MAX_STDERR_LINE_CHARS) -> str:
-    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or ""))
-    cleaned = CONTROL_CHAR_RE.sub(" ", cleaned).strip()
-    return cleaned[:limit]
+    # Cut first: the cleaning below runs per character and an ssh line has no length limit.
+    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or "")[:limit * 16])
+    cleaned = CONTROL_CHAR_RE.sub(" ", cleaned)
+    cleaned = "".join(" " if _unsafe_char(ch) else ch for ch in cleaned)
+    return cleaned.strip()[:limit]
 
 
 def validate_socket_path(raw: str, label: str) -> str:
@@ -433,6 +454,7 @@ class TunnelSupervisor:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
+            errors="replace",  # a byte that is not valid UTF-8 must not end the reader thread
             bufsize=1,
         )
         last_lines: list[str] = []

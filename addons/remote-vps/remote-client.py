@@ -20,6 +20,7 @@ import stat
 import subprocess
 import sys
 import time
+import unicodedata
 from pathlib import Path
 
 DEFAULT_SOCK = str(Path.home() / ".local" / "state" / "sonar" / "mcp.sock")
@@ -50,14 +51,34 @@ SAFE_LABEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SAFE_REMOTE_BIN_RE = re.compile(r"^/[A-Za-z0-9_./-]{1,255}$")
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+# Unicode categories that never belong in a printed line: control and format characters (C1 controls,
+# zero-width and bidirectional marks), lone surrogates (they cannot be encoded as UTF-8), private use,
+# line and paragraph separators.
+UNSAFE_CATEGORIES = frozenset(("Cc", "Cf", "Cs", "Co", "Zl", "Zp"))
+# Invisible characters outside those categories (combining grapheme joiner, fillers, variation
+# selectors, noncharacters, the tag and variation-selector block): they can hide data in a line.
+IGNORABLE_RANGES = ((0x034F, 0x034F), (0x115F, 0x1160), (0x17B4, 0x17B5), (0x180B, 0x180F), (0x2065, 0x2065),
+                    (0x3164, 0x3164), (0xFDD0, 0xFDEF), (0xFE00, 0xFE0F), (0xFFA0, 0xFFA0), (0xFFF0, 0xFFF8),
+                    (0xE0000, 0xE0FFF))
+
+
+def _unsafe_char(ch: str) -> bool:
+    if unicodedata.category(ch) in UNSAFE_CATEGORIES:
+        return True
+    cp = ord(ch)
+    if (cp & 0xFFFE) == 0xFFFE:  # the last two code points of every plane are noncharacters
+        return True
+    return cp >= 0x034F and any(lo <= cp <= hi for lo, hi in IGNORABLE_RANGES)
 ALLOWED_SSH_FLAGS = {"-i", "-p", "-J", "-l", "-4", "-6"}
 
 _last_kickstart = 0.0
 
 
 def sanitize_text(raw: str, max_len: int = 200) -> str:
-    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or ""))
+    # Cut first: the cleaning below runs per character and the input can be megabytes.
+    cleaned = ANSI_ESCAPE_RE.sub("", str(raw or "")[:max_len * 16])
     cleaned = CONTROL_CHAR_RE.sub(" ", cleaned)
+    cleaned = "".join(" " if _unsafe_char(ch) else ch for ch in cleaned)
     return " ".join(cleaned.split())[:max_len]
 
 
@@ -392,7 +413,7 @@ def main() -> int:
                     {
                         "jsonrpc": "2.0",
                         "id": 1,
-                        "error": {"code": -32000, "message": f"Sonar memory unavailable: {exc}"},
+                        "error": {"code": -32000, "message": f"Sonar memory unavailable: {sanitize_text(str(exc), 400)}"},
                     },
                     ensure_ascii=False,
                 )
@@ -418,7 +439,7 @@ def main() -> int:
                 err_reply = {
                     "jsonrpc": "2.0",
                     "id": message["id"],
-                    "error": {"code": -32000, "message": f"Sonar memory unavailable: {exc}"},
+                    "error": {"code": -32000, "message": f"Sonar memory unavailable: {sanitize_text(str(exc), 400)}"},
                 }
                 try:
                     sys.stdout.write(json.dumps(err_reply, ensure_ascii=False) + "\n")
