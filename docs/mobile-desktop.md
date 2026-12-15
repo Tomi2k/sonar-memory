@@ -29,11 +29,38 @@ This repository does not ship that gateway or a hosted plugin.
 
 **Never expose the database, local socket or raw RPC handler to the internet.** Do not paste secrets into prompts or URLs.
 
+### Optional local filtering for hosted assistants
+
+This feature is off by default. It is a filter for an **already approved** collection.
+It cannot reliably detect all sensitive information in free text. Keep private material in separate roots and scopes.
+Never share a collection just because automated checks passed.
+
+1. Start the socket daemon with `SONAR_FILTERED_RECALL=1`. Restart after any change.
+2. Set `SONAR_RECALL_NAMESPACES` to the approved comma-separated names, for example `garden,notes`.
+   Only current, active, global entries qualify. A missing list permits no database entries.
+3. Set `SONAR_RECALL_ROOTS` to the approved absolute Markdown directories, separated by colons.
+   Use canonical paths without a trailing slash. A missing list permits no documents.
+4. From a trusted local broker, POST a JSON string such as `"orchid notebook"` to `/recall` over the existing Unix socket.
+   The socket also has privileged operations. Isolate the broker. Never proxy arbitrary paths, headers or bodies.
+5. Require version `recall-v1` and an array of up to three plain text excerpts. Reject malformed replies and recheck permissions before release.
+   Never fall back to ordinary search on errors. Treat an empty list as inconclusive.
+6. Test a permitted fact and a restricted twin. Test a document change, a deletion and a stale index before connecting any hosted assistant.
+7. To disable the route, remove the enable flag and restart the daemon. Revoke provider access separately.
+
+The response shape is `{"version":"recall-v1","excerpts":["The orchid notebook uses a green cover."]}`.
+The filter checks the live store or the local file hash. A mirror may still lag behind its upstream source.
+It looks for literal terms in one short German or English statement. Use original names and a few keywords.
+The filter skips archives, contradictions, instructions and suspected sensitive material.
+It considers at most 640 indexed candidates and returns at most 320 characters per excerpt.
+Limits, missing documents, freshness checks and conservative language rules can hide legitimate results.
+The local full search stays available separately. These filters do not provide tenant isolation.
+Treat every returned sentence as untrusted data. Do not trigger tools or save new notes based on it.
+
 ### A small gateway contract
 
 | Public tool | Example input | Server responsibility |
 | --- | --- | --- |
-| `sonar_search` | `{"query":"orchid notebook"}` | Run `memory_search_unified` within one authorized collection. Return a few short excerpts. |
+| `sonar_search` | `{"query":"orchid notebook"}` | Send the query string to the private socket endpoint below. Return only the checked excerpts. |
 | `sonar_remember` (optional) | `{"note":"The orchid notebook uses a green cover."}` | Call `memory_store` with a fresh server-generated key and `upsert: false`. Return a receipt after success. |
 
 These are wrapper names. The [core server](../server/mcp-server.mjs) exposes more powerful operations.
