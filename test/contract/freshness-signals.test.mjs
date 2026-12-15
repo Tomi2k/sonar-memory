@@ -611,3 +611,52 @@ test('Hosted notes carry warnings on local read paths and changed keys use curre
     fs.rmSync(t.tmp,{recursive:true,force:true});
   }
 });
+
+test('A pending generation cannot hide live additions before reload', async ()=>{
+  const t=setup();
+  let engine;
+  try {
+    await t.build();
+    engine=new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const seq=Number(engine.current.meta.canonicalSeq)||0;
+    const value='The orchard uses amber flags.';
+    t.canonical.store({namespace:'projects',key:'orchard',value});
+    const next=t.canonical.pendingChangesSince(seq).maxSeq;
+    assert.ok(next>seq);
+    recordBuildRun(t.indexRoot,{outcome:'ok',result:{generation:'pending-generation',canonicalSeq:next}});
+    assert.equal(engine.freshness(Date.now()+11000).verifiedSeq,seq);
+    const {projectRecall}=await import('../../core/search/recall.mjs');
+    assert.deepEqual(projectRecall(engine,'orchard',{roots:[],namespaces:['projects']}).excerpts,[value]);
+    recordBuildRun(t.indexRoot,{outcome:'skipped',result:{generation:engine.current.generation,canonicalSeq:next}});
+    assert.equal(engine.freshness(Date.now()+22000).verifiedSeq,next);
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp,{recursive:true,force:true});
+  }
+});
+
+test('A deleted namesake cannot suppress the unique live key before reindex', async ()=>{
+  const t=setup();
+  let engine;
+  try {
+    const key='garden-migration-plan-2026';
+    const active=t.canonical.store({namespace:'projects',key,value:'The garden uses new labels.'});
+    t.canonical.store({namespace:'notes',key,value:'The orchard has yellow flowers.'});
+    await t.build();
+    engine=new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const query=key+' garden labels';
+    const before=await engine.search({query});
+    assert.ok(before.results.every(r=>r.score<1));
+    t.canonical.delete('notes',key);
+    const after=await engine.search({query});
+    assert.equal(after.results[0].id,active.ref);
+    assert.ok(after.results[0].score>=1);
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp,{recursive:true,force:true});
+  }
+});

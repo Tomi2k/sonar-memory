@@ -84,7 +84,10 @@ export class SearchEngine {
     try {
       const buildStatus = readBuildStatus(this.indexRoot);
       const indexedSeq = Number(c.meta.canonicalSeq) || 0;
-      const verifiedSeq = Math.max(indexedSeq, Number(buildStatus?.canonicalSeq) || 0);
+      // A newly built generation may still be waiting for the reader to reload.
+      const verifiedSeq = buildStatus?.generation === c.generation
+        ? Math.max(indexedSeq, Number(buildStatus.canonicalSeq) || 0)
+        : indexedSeq;
       const pending = this.canonicalStore?.pendingChangesSince
         ? this.canonicalStore.pendingChangesSince(verifiedSeq)
         : null;
@@ -598,6 +601,7 @@ export class SearchEngine {
     for (const term of keyLikeTerms) {
       const owners = new Set(); // trusted sources that carry this key
       for (const kh of c.stmts.exactKey.all(term)) {
+        if (overlay.purged.has(kh.source_id) || (!includeHistory && overlay.deleted.has(kh.source_id))) continue;
         if (deltaById.has(kh.source_id) || hostedFrame(kh).untrusted || !filter.matches(kh)) continue;
         const trusted = !isUntrustedTrust(kh.trust);
         if (trusted) {
