@@ -715,6 +715,27 @@ export class SonarServer {
         }
         return;
       }
+      // Unix socket only. Never register this as a model-selectable RPC tool.
+      if (process.env.SONAR_FILTERED_RECALL === '1' && req.method === 'POST' && req.url === '/recall') {
+        try {
+          const chunks = [];
+          let size = 0;
+          for await (const chunk of req) {
+            size += chunk.length;
+            if (size > 1024) throw new Error();
+            chunks.push(chunk);
+          }
+          const query = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+          if (typeof query !== 'string' || query.length > 128) throw new Error();
+          const result = await this.callWorker('recall', {query}, 8000);
+          res.writeHead(200, {'content-type':'application/json','cache-control':'no-store'});
+          res.end(JSON.stringify(result));
+        } catch {
+          res.writeHead(503);
+          res.end();
+        }
+        return;
+      }
       if (req.method !== 'POST' || req.url !== '/rpc') {
         res.writeHead(404);
         res.end();

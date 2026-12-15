@@ -4,6 +4,7 @@ import { parentPort, workerData } from 'node:worker_threads';
 import { CanonicalStore } from '../core/store/canonical.mjs';
 import { OfflineEmbedder } from '../core/embedder.mjs';
 import { OfflineReranker } from '../core/reranker.mjs';
+import { projectRecall } from '../core/search/recall.mjs';
 import { SearchEngine } from '../core/search/engine.mjs';
 
 const cfg = workerData;
@@ -64,7 +65,12 @@ parentPort.on('message', async (msg) => {
   const { id, action, payload } = msg;
   try {
     let result;
-    if (action === 'search') {
+    if (action === 'recall') {
+      result = projectRecall(engine, payload.query, {
+        roots:(process.env.SONAR_RECALL_ROOTS || '').split(':').filter(Boolean),
+        namespaces:(process.env.SONAR_RECALL_NAMESPACES || '').split(',').filter(Boolean)
+      });
+    } else if (action === 'search') {
       result = await engine.search(payload || {});
     } else if (action === 'embed_and_conflicts') {
       const vec = await embedder.embedPassages([payload.text]);

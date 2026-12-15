@@ -42,7 +42,7 @@ class DeterministicTestEmbedder {
 }
 
 function setup() {
-  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'sonar-fresh-'));
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sonar-fresh-'));
   const dbPath = path.join(tmp, 'memory.db');
   const indexRoot = path.join(tmp, 'index');
   const mdRoot = path.join(tmp, 'sources/local');
@@ -508,5 +508,73 @@ test('Real process: a run killed with SIGKILL is recorded as aborted by the next
     assert.equal(st.lastStartPid, 301);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('Scoped recall ranks eligible evidence before the candidate cap', async () => {
+  const t = setup();
+  let engine;
+  try {
+    for (let i = 0; i < 155; i++) {
+      t.canonical.store({namespace:'other', key:'short-' + i, value:'Lunavo Meridi. ' + i});
+    }
+    t.canonical.store({namespace:'projects', key:'blue', value:'Lunavo Meridi manages the large garden in the northern part of the botanical research park.'});
+    await t.build();
+    engine = new SearchEngine({indexRoot:t.indexRoot, embedder:t.embedder, canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const found = await engine.search({query:'Lunavo Meridi',namespace:'projects',rerank:'off',lexical_only:true});
+    assert.equal(found.lowConfidence, false);
+    assert.deepEqual(found.results.map(x=>x.key), ['blue']);
+    assert.ok(found.results[0].lexicalScore > 0);
+    t.canonical.store({namespace:'projects', key:'blue', value:'The garden is closed.'});
+    const gone = await engine.search({query:'Lunavo Meridi',namespace:'projects',rerank:'off',lexical_only:true});
+    assert.equal(gone.lowConfidence,true);
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp, {recursive:true,force:true});
+  }
+});
+
+test('Safe projection finds current statements across sources and validates live documents', async () => {
+  const t = setup();
+  let engine;
+  try {
+    const {projectRecall} = await import('../../core/search/recall.mjs');
+    const doc=path.join(t.mdRoot,'projects','reference.md');
+    const fact='Lunavo Meridi manages the garden.';
+    fs.writeFileSync(doc,'# Field notes\n\n'+fact+'\n\nPrivate link https://example.org/\n');
+    for(let i=0;i<155;i++) {
+      fs.writeFileSync(path.join(t.mdRoot,'projects','login-'+i+'.md'),'Lunavo Meridi '+i);
+    }
+    t.canonical.store({namespace:'projects',key:'garden',value:'The orchard uses green labels.'});
+    await t.build();
+    engine = new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const permitted={roots:[t.mdRoot],namespaces:['projects']};
+    const ask=q=>projectRecall(engine,q,permitted);
+    assert.deepEqual(projectRecall(engine,'Lunavo Meridi').excerpts,[]);
+    assert.deepEqual(projectRecall(engine,'orchard').excerpts,[]);
+    t.canonical.store({namespace:'projects',scope:'private',key:'hidden',value:'The moonflower uses green labels.'});
+    assert.deepEqual(ask('moonflower').excerpts,[]);
+    assert.deepEqual(ask('Who is Lunavo Meridi?').excerpts,[fact]);
+    assert.deepEqual(ask('orchard labels').excerpts,['The orchard uses green labels.']);
+    fs.writeFileSync(doc,'Lunavo Meridi moved.');
+    assert.deepEqual(ask('Lunavo Meridi'),ask('Nonexistentword'));
+    t.canonical.store({namespace:'projects',key:'garden',value:'The orchard uses orange labels.'});
+    assert.deepEqual(ask('orchard green').excerpts,[]);
+    assert.deepEqual(ask('orchard orange').excerpts,['The orchard uses orange labels.']);
+    t.canonical.delete('projects','garden');
+    assert.deepEqual(ask('orchard orange').excerpts,[]);
+    t.canonical.store({namespace:'projects',key:'fresh',value:'The evergreen uses red labels.'});
+    assert.equal(ask('evergreen').excerpts.length,1);
+    for(const f of [{},{stale:true},{stale:false,error:'fail'},{stale:false}]) {
+      engine.freshness=()=>f;
+      assert.deepEqual(ask('evergreen').excerpts,[]);
+    }
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp,{recursive:true,force:true});
   }
 });

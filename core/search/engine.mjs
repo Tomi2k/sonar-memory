@@ -144,7 +144,7 @@ export class SearchEngine {
       let hit = false;
       try { hit = probe(clause); } catch { hit = true; /* no false signal on an FTS error */ }
       if (!hit && deltaEntries.length) {
-        deltaHay ??= deltaEntries.map((d) => normalizeText(`${d.key} ${d.raw_text}`));
+        deltaHay ??= deltaEntries.filter(d => !filter || filter.matches(d)).map((d) => normalizeText(`${d.key} ${d.raw_text}`));
         hit = deltaHay.some((h) => h.includes(term));
       }
       if (!hit && !unmatched.includes(original)) unmatched.push(original);
@@ -415,10 +415,9 @@ export class SearchEngine {
     return { namespaces, project, provenance, includeArchive, hasFilter, matches };
   }
 
-  _buildVectorFilter(filter) {
-    if (!filter.hasFilter) return { allowedBitset: null, allowedList: null };
-    const c = this.current;
-    const where = ['c.vec_slot IS NOT NULL'];
+  // Bound parameters only. Constrain sources before ranking, not after LIMIT.
+  _scopeSql(filter) {
+    const where = ['1=1'];
     const params = [];
     if (filter.namespaces) {
       const arr = [...filter.namespaces];
@@ -434,6 +433,26 @@ export class SearchEngine {
       where.push(`s.provenance IN (${arr.map(() => '?').join(',')})`);
       params.push(...arr);
     }
+    return { where, params };
+  }
+
+  _rankText(query, filter) {
+    if (!filter.hasFilter) return this.current.stmts.ftsMain.all(query, 120);
+    const { where, params } = this._scopeSql(filter);
+    return this.current.db.prepare(`
+      SELECT fts_main.rowid AS chunk_id, bm25(fts_main, 2.0, 1.0) AS rank
+      FROM fts_main JOIN chunks c ON c.chunk_id = fts_main.rowid
+      JOIN sources s ON s.id = c.source_id
+      WHERE fts_main MATCH ? AND ${where.join(' AND ')}
+      ORDER BY rank LIMIT 120
+    `).all(query, ...params);
+  }
+
+  _buildVectorFilter(filter) {
+    if (!filter.hasFilter) return { allowedBitset: null, allowedList: null };
+    const c = this.current;
+    const { where, params } = this._scopeSql(filter);
+    where.push('c.vec_slot IS NOT NULL');
     const rows = c.db.prepare(`
       SELECT c.vec_slot FROM chunks c
       JOIN sources s ON s.id = c.source_id
@@ -500,16 +519,17 @@ export class SearchEngine {
       : { deleted: new Set(), purged: new Set(), superseded: new Map(), conflicts: new Map(), openConflictCount: 0, supersededCount: 0 };
 
     // 1. Exakt-Fast-Path (< 5 ms, umgeht Embedding & Reranker bei direkter Schlüssel-/ID-Suche!)
-    const deltaEntries = this.canonicalStore
-      ? this.canonicalStore.getDeltaEntriesSince(c.meta.canonicalSeq || 0).filter(filter.matches)
+    const allChanges = this.canonicalStore
+      ? this.canonicalStore.getDeltaEntriesSince(c.meta.canonicalSeq || 0)
       : [];
-    const deltaById = new Map(deltaEntries.map((r) => [r.id, r]));
+    const deltaEntries = allChanges.filter(filter.matches);
+    const deltaById = new Map(allChanges.map((r) => [r.id, r]));
 
     const exactKey = detectExactQueryKey(query);
     if (exactKey) {
       const t0 = performance.now();
       const exactRows = c.stmts.exactKey.all(exactKey).filter(filter.matches)
-        .map((row) => deltaById.get(row.source_id) || row);
+        .map((row) => deltaById.get(row.source_id) || row).filter(filter.matches);
       for (const d of deltaEntries) {
         if (normalizeText(d.key) === exactKey || normalizeText(d.id) === exactKey || normalizeText(d.id.replace(/^memory_entries:/, '')) === exactKey) {
           if (!exactRows.some((r) => (r.source_id || r.id) === d.id)) exactRows.unshift(d);
@@ -523,7 +543,7 @@ export class SearchEngine {
           const score = 1000 + trustBonus + titleBonus + tierBonus;
           return { row, score, exactMatch: true, lexicalScore: score };
         }).sort((a, b) => b.score - a.score);
-        const fastResults = this._applyStatusAndFormat(scoredFast, { overlay, includeHistory, limit, query });
+        const fastResults = this._applyStatusAndFormat(scoredFast, { overlay, includeHistory, limit, query, filter });
         if (fastResults.length > 0) {
           timings.fastPathMs = Math.round(performance.now() - t0);
           return {
@@ -557,7 +577,7 @@ export class SearchEngine {
     const lexicalHits = new Map(); // chunk_id -> { rankIdx, bm25, keyBoost }
     if (ftsQuery) {
       try {
-        const rows = c.stmts.ftsMain.all(ftsQuery, 120);
+        const rows = this._rankText(ftsQuery, filter);
         rows.forEach((r, i) => {
           lexicalHits.set(r.chunk_id, { rankIdx: i, bm25: Math.abs(r.rank), keyBoost: 0 });
         });
@@ -663,7 +683,7 @@ export class SearchEngine {
     for (const cand of topChunks) {
       let row = c.stmts.chunkWithSource.get(cand.chunkId);
       if (!row || !filter.matches(row)) continue;
-      if (deltaById.has(row.source_id)) row = deltaById.get(row.source_id);
+      if (deltaById.has(row.source_id)) continue; // Live text is scored separately below.
       // Archive-Tier bekommt Malus; untrusted workspace-doc / archive-doc werden streng unter own-rule / internal-memory gewichtet
       const tierFactor = (!filter.includeArchive && row.tier === 'archive') ? 0.72 : 1.0;
       const trustFactor = row.trust === 'own-rule'
@@ -722,7 +742,7 @@ export class SearchEngine {
       .sort((a, b) => b.score - a.score);
 
     // Status-Overlay 2.3 VOR dem Reranking anwenden (gelöschte raus, superseded-Nachfolger nachziehen!)
-    merged = this._resolveStatusCandidates(merged, { overlay, includeHistory });
+    merged = this._resolveStatusCandidates(merged, { overlay, includeHistory, filter });
     timings.fuseMs = Math.round(performance.now() - tFuse);
 
     // 5. Local cross-encoder reranker (default K=8, adaptive K=20, 250 ms timeout -> RRF fallback)
@@ -758,7 +778,7 @@ export class SearchEngine {
     const shown = merged.slice(0, limit);
     const hasLexicalEvidence = shown.some((m) => m.keyPinned || m.exactMatch || (m.lexicalScore ?? 0) > 0);
     const tEvidence = performance.now();
-    const signals = this._signals({ query, deltaEntries, overlay, filter, includeHistory, hasLexicalEvidence, resultCount: shown.length });
+    const signals = this._signals({ query, deltaEntries: allChanges, overlay, filter, includeHistory, hasLexicalEvidence, resultCount: shown.length });
     timings.evidenceMs = Math.round(performance.now() - tEvidence);
 
     const finalResults = this._formatFinalResults(merged, { limit, overlay });
@@ -779,7 +799,7 @@ export class SearchEngine {
     };
   }
 
-  _resolveStatusCandidates(items, { overlay, includeHistory }) {
+  _resolveStatusCandidates(items, { overlay, includeHistory, filter }) {
     const out = [];
     const byId = new Map();
     const seenHashes = new Set();
@@ -821,6 +841,7 @@ export class SearchEngine {
       if (succ && !includeHistory) {
         // Aktiven Nachfolger nachziehen; falls Nachfolger nicht auflösbar ist, Ursprungseintrag behalten (kein Blackholing!)
         const targetRow = this._loadSuccessorRow(succ.target);
+        if (filter?.hasFilter && !filter.matches(targetRow)) continue;
         if (targetRow && !overlay.deleted.has(succ.target) && !overlay.purged?.has(succ.target)) {
           pushUnique({
             ...item,
@@ -894,8 +915,8 @@ export class SearchEngine {
     };
   }
 
-  _applyStatusAndFormat(items, { overlay, includeHistory, limit }) {
-    const resolved = this._resolveStatusCandidates(items, { overlay, includeHistory });
+  _applyStatusAndFormat(items, { overlay, includeHistory, limit, filter }) {
+    const resolved = this._resolveStatusCandidates(items, { overlay, includeHistory, filter });
     return this._formatFinalResults(resolved, { limit, overlay });
   }
 
@@ -926,7 +947,7 @@ export class SearchEngine {
         truncated: preview.length < (r.text_len ?? raw.length)
       };
       if (item.semanticSimilarity !== undefined) out.semanticSimilarity = Number(item.semanticSimilarity.toFixed(4));
-      if (item.lexicalScore !== undefined) out.lexicalScore = Number(item.lexicalScore.toFixed(3));
+      if (item.lexicalScore !== undefined) out.lexicalScore = Number(item.lexicalScore.toPrecision(6));
       if (item.rerankScore !== undefined) out.rerankScore = item.rerankScore;
       if (isUntrustedTrust(r.trust)) {
         out.untrusted = true;
