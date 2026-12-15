@@ -4,6 +4,8 @@
 
 **One shared, 100% offline long-term memory for every AI agent you use — Claude Code, Codex, Antigravity, Grok, and any MCP client.**
 
+**Hosted apps** [ChatGPT, Gemini and Claude Cowork](docs/mobile-desktop.md) process selected data in the cloud. The offline claims refer to the Sonar core.
+
 > **Less AI theater. More results.** Built for daily production work, measured on real corpora, zero cloud calls, zero vendor lock-in.
 
 ---
@@ -77,9 +79,15 @@ sonar-check
 
 ---
 
+## Mobile and desktop apps
+
+[Connect ChatGPT, Gemini and Claude Cowork](docs/mobile-desktop.md) and verify a note across devices.
+Hosted assistants require a separate authenticated gateway. Their providers process the excerpts you choose to share.
+The local setup below runs independently.
+
 ## Connect Any AI Harness (Claude, Codex, Antigravity, Grok)
 
-Every agent connects through the exact same thin stdio proxy (`~/.local/bin/sonar-mcp`), talking to the single local daemon over Unix socket:
+Each local client below connects through the same thin stdio proxy (`~/.local/bin/sonar-mcp`), talking to the single local daemon over Unix socket:
 
 ### Claude Code (`~/.claude.json`)
 ```json
