@@ -42,7 +42,13 @@ function recencyFactor(kind, updatedMs, nowMs) {
   return 0.80 + 0.20 * decay;
 }
 
+function forRanking(row) {
+  const frame=hostedFrame(row);
+  return frame.untrusted ? {...row,...frame} : row;
+}
+
 const TRUST_FAST_PATH_BONUS = {
+  'untrusted': 50,
   'own-rule': 300,
   'internal-memory': 200,
   'workspace-doc': 50,
@@ -503,6 +509,7 @@ export class SearchEngine {
         match: 'semantic',
         similarity: Number(h.score.toFixed(3)),
         updatedAt: new Date(row.updated).toISOString(),
+        ...hostedFrame(row),
         preview: row.raw_text.slice(0, 180)
       });
     }
@@ -529,7 +536,7 @@ export class SearchEngine {
     const allChanges = this.canonicalStore
       ? this.canonicalStore.getDeltaEntriesSince(c.meta.canonicalSeq || 0,{includeHistory})
       : [];
-    const deltaEntries = allChanges.filter(row=>!row.masked && filter.matches(row));
+    const deltaEntries = allChanges.filter(row=>!row.masked && filter.matches(row)).map(forRanking);
     const deltaById = new Map(allChanges.map((r) => [r.id, r]));
 
     const exactKey = detectExactQueryKey(query);
@@ -543,7 +550,7 @@ export class SearchEngine {
         }
       }
       if (exactRows.length > 0) {
-        const scoredFast = exactRows.map((row) => {
+        const scoredFast = exactRows.map(forRanking).map((row) => {
           const trustBonus = TRUST_FAST_PATH_BONUS[row.trust] ?? 0;
           const titleBonus = normalizeText(row.key || '') === exactKey ? 100 : 0;
           const tierBonus = row.tier === 'curated' ? 25 : 0;
@@ -621,6 +628,7 @@ export class SearchEngine {
     for (const term of extractTrigramTerms(query)) {
       const kHits = c.stmts.exactKey.all(term);
       for (const kh of kHits) {
+        if (hostedFrame(kh).untrusted) continue;
         const cur = lexicalHits.get(kh.chunk_id) || { rankIdx: lexicalHits.size, bm25: 0, keyBoost: 0 };
         cur.keyBoost += 5.0;
         lexicalHits.set(kh.chunk_id, cur);
@@ -693,11 +701,12 @@ export class SearchEngine {
       let row = c.stmts.chunkWithSource.get(cand.chunkId);
       if (!row || !filter.matches(row)) continue;
       if (deltaById.has(row.source_id)) continue; // Live text is scored separately below.
+      row=forRanking(row);
       // Archive-Tier bekommt Malus; untrusted workspace-doc / archive-doc werden streng unter own-rule / internal-memory gewichtet
       const tierFactor = (!filter.includeArchive && row.tier === 'archive') ? 0.72 : 1.0;
       const trustFactor = row.trust === 'own-rule'
         ? 1.25
-        : (row.trust === 'internal-memory' ? 1.0 : (row.trust === 'workspace-doc' ? 0.55 : 0.45));
+        : (row.trust === 'internal-memory' ? 1.0 : (row.trust === 'workspace-doc' || row.trust === 'untrusted' ? 0.55 : 0.45));
       const recFactor = recencyFactor(row.kind, row.updated, nowMs);
       const keyPinned = pinnedIds.has(row.source_id);
       const totalScore = cand.rrf * tierFactor * trustFactor * recFactor + (keyPinned ? 1 : 0);
@@ -731,7 +740,7 @@ export class SearchEngine {
         if (qTokens.length > 0 && hits > 0) {
           const frac = hits / qTokens.length;
           if (frac >= 0.4 || hits >= 2) {
-            const deltaScore = 0.045 * frac + (hay.includes(normalizeText(query)) ? 0.04 : 0);
+            const deltaScore = (0.045 * frac + (hay.includes(normalizeText(query)) ? 0.04 : 0)) * (d.untrusted ? 0.55 : 1);
             bySource.set(d.id, {
               row: d,
               score: deltaScore,
@@ -854,7 +863,7 @@ export class SearchEngine {
         if (targetRow && !overlay.deleted.has(succ.target) && !overlay.purged?.has(succ.target)) {
           pushUnique({
             ...item,
-            row: targetRow,
+            row: forRanking(targetRow),
             score: item.score,
             rerankText: `${targetRow.header || ''}${targetRow.raw_text}`,
             redirectNotice: `Überholt: ${id} → aktuell ${succ.target}${succ.reason ? ' (' + succ.reason + ')' : ''}`,

@@ -118,7 +118,7 @@ test('Projection policy rejects missing files, symlinks, size overflow and timeo
       stmts:{chunkWithSource:{get:()=>row},sourceById:{get:()=>({alt_paths_json:'[]',...row})}}},canonicalStore:store};
   const ask=(allowWorkspace=true)=>projectRecall(engine,'garden',{roots:[dir],namespaces:[],allowWorkspace}).excerpts;
   assert.deepEqual(ask(),[]);
-  fs.writeFileSync(file,raw_text);
+  fs.writeFileSync(file,raw_text,{mode:0o600});
   assert.deepEqual(ask(),[raw_text]);
   assert.deepEqual(ask(false),[]);
   const source=engine.current.stmts.sourceById;
@@ -144,7 +144,7 @@ test('Projection policy rejects missing files, symlinks, size overflow and timeo
     row.hash=createHash('sha256').update(full).digest('hex');
     assert.deepEqual(ask(),[]);
   }
-  fs.writeFileSync(file,raw_text);
+  fs.writeFileSync(file,raw_text,{mode:0o600});
   row.hash=createHash('sha256').update(raw_text).digest('hex');
   fs.symlinkSync(file,link);
   row.uri='file://'+link;

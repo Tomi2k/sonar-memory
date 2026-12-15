@@ -543,7 +543,7 @@ test('Safe projection finds current statements across sources and validates live
     const {projectRecall} = await import('../../core/search/recall.mjs');
     const doc=path.join(t.mdRoot,'projects','reference.md');
     const fact='Lunavo Meridi manages the garden.';
-    fs.writeFileSync(doc,'# Field notes\n\n'+fact+'\n\nRelated link https://example.org/\n');
+    fs.writeFileSync(doc,'# Field notes\n\n'+fact+'\n\nRelated link https://example.org/\n',{mode:0o600});
     for(let i=0;i<155;i++) {
       fs.writeFileSync(path.join(t.mdRoot,'projects','login-'+i+'.md'),'Lunavo Meridi '+i);
     }
@@ -654,6 +654,32 @@ test('A deleted namesake cannot suppress the unique live key before reindex', as
     const after=await engine.search({query});
     assert.equal(after.results[0].id,active.ref);
     assert.ok(after.results[0].score>=1);
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp,{recursive:true,force:true});
+  }
+});
+
+test('Assistant notes lose the trusted score and carry warnings on semantic conflicts', async ()=>{
+  const t=setup();
+  let engine;
+  try {
+    const key='garden-order-2026', value='The meadow uses yellow markers.';
+    const trusted=t.canonical.store({key,value,namespace:'projects'});
+    const hosted=t.canonical.store({key,value,namespace:'notes',provenance_type:'agent_output'});
+    await t.build();
+    engine=new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const get=async namespace=>(await engine.search({query:key,namespace})).results[0];
+    const good=await get('projects'), note=await get('notes');
+    assert.equal(good.id,trusted.ref);
+    assert.equal(note.id,hosted.ref);
+    assert.ok(note.untrusted && note.score<good.score);
+    const conflicts=await engine.findSemanticConflicts(await t.embedder.embedQuery(value),'notes',null,-1);
+    const preview=conflicts.find(r=>r.id===hosted.ref);
+    assert.ok(preview.untrusted && preview.content_warning);
+    assert.equal(preview.trust,'untrusted');
   } finally {
     engine?.close();
     t.canonical.close();

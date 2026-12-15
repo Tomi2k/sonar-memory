@@ -147,7 +147,7 @@ export class OfflineReranker {
       const t = item?.row?.trust;
       if (t === 'own-rule') return 2.0;
       if (t === 'internal-memory') return 1.0;
-      if (t === 'workspace-doc') return -1.5;
+      if (t === 'workspace-doc' || t === 'untrusted') return -1.5;
       if (t === 'archive-doc') return -2.0;
       return 0;
     };
