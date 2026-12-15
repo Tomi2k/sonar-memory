@@ -41,8 +41,8 @@ class DeterministicTestEmbedder {
   async embedPassages(arr) { return arr.map((t) => this._vec(t)); }
 }
 
-function setup() {
-  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'sonar-fresh-'));
+function setup(parent=os.tmpdir()) {
+  const tmp = fs.mkdtempSync(path.join(fs.realpathSync(parent), 'sonar-fresh-'));
   const dbPath = path.join(tmp, 'memory.db');
   const indexRoot = path.join(tmp, 'index');
   const mdRoot = path.join(tmp, 'sources/local');
@@ -537,13 +537,13 @@ test('Scoped recall ranks eligible evidence before the candidate cap', async () 
 });
 
 test('Safe projection finds current statements across sources and validates live documents', async () => {
-  const t = setup();
+  const t = setup(process.cwd());
   let engine;
   try {
     const {projectRecall} = await import('../../core/search/recall.mjs');
     const doc=path.join(t.mdRoot,'projects','reference.md');
     const fact='Lunavo Meridi manages the garden.';
-    fs.writeFileSync(doc,'# Field notes\n\n'+fact+'\n\nPrivate link https://example.org/\n');
+    fs.writeFileSync(doc,'# Field notes\n\n'+fact+'\n\nRelated link https://example.org/\n');
     for(let i=0;i<155;i++) {
       fs.writeFileSync(path.join(t.mdRoot,'projects','login-'+i+'.md'),'Lunavo Meridi '+i);
     }
@@ -551,7 +551,7 @@ test('Safe projection finds current statements across sources and validates live
     await t.build();
     engine = new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
     engine.loadGeneration();
-    const permitted={roots:[t.mdRoot],namespaces:['projects']};
+    const permitted={allowWorkspace:true,roots:[t.mdRoot],namespaces:['projects']};
     const ask=q=>projectRecall(engine,q,permitted);
     assert.deepEqual(projectRecall(engine,'Lunavo Meridi').excerpts,[]);
     assert.deepEqual(projectRecall(engine,'orchard').excerpts,[]);
@@ -572,6 +572,39 @@ test('Safe projection finds current statements across sources and validates live
       engine.freshness=()=>f;
       assert.deepEqual(ask('evergreen').excerpts,[]);
     }
+  } finally {
+    engine?.close();
+    t.canonical.close();
+    fs.rmSync(t.tmp,{recursive:true,force:true});
+  }
+});
+
+test('Hosted notes carry warnings on local read paths and changed keys use current provenance', async ()=>{
+  const t=setup();
+  let engine;
+  try {
+    const key='hosted-note-garden', namespace='projects';
+    const params={key,namespace,value:'The garden uses BUG-45678 for labels.'};
+    t.canonical.store(params);
+    await t.build();
+    engine=new SearchEngine({indexRoot:t.indexRoot,embedder:t.embedder,canonicalStore:t.canonical});
+    engine.loadGeneration();
+    const check=()=>engine.search({query:'BUG-45678',provenance_filter:['agent_output'],lexical_only:true,rerank:'off'});
+    t.canonical.store({...params,provenance_type:'agent_output'});
+    const entry=t.canonical.retrieve(namespace,key);
+    const hit=await check();
+    assert.equal(hit.fastPath,'exact-key-btree');
+    for(const item of [entry,engine.source(entry.id),t.canonical.list({namespace}).entries[0],hit.results[0],t.canonical.getHistory(entry.id).entry]){
+      assert.equal(item.untrusted,true);
+      assert.equal(item.trust,'untrusted');
+      assert.ok(item.content_warning);
+    }
+    t.canonical.store({...params,provenance_type:'agent_output',value:'The garden uses green labels.'});
+    assert.equal((await check()).fastPath,undefined);
+    t.canonical.delete(namespace,key);
+    assert.equal((await check()).results.length,0);
+    const history=await engine.search({query:key,include_history:true,lexical_only:true,rerank:'off'});
+    assert.equal(history.results[0].value,'The garden uses green labels.');
   } finally {
     engine?.close();
     t.canonical.close();

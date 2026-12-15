@@ -1,3 +1,5 @@
+import {hostedFrame} from '../store/canonical.mjs';
+import {extractExactKeys} from '../normalize.mjs';
 // Sonar Hybrid-Suchpipeline:
 // 1. Exakt-Fast-Path (< 5 ms via chunk_keys B-Tree, umgeht Embedding & Reranker bei eindeutigem Treffer)
 // 2. SQLite FTS5 (fts_main exact 2x + stem 1x) + fts_ident Trigramm
@@ -144,7 +146,7 @@ export class SearchEngine {
       let hit = false;
       try { hit = probe(clause); } catch { hit = true; /* no false signal on an FTS error */ }
       if (!hit && deltaEntries.length) {
-        deltaHay ??= deltaEntries.filter(d => !filter || filter.matches(d)).map((d) => normalizeText(`${d.key} ${d.raw_text}`));
+        deltaHay ??= deltaEntries.filter(d => !d.masked && (!filter || filter.matches(d))).map((d) => normalizeText(`${d.key} ${d.raw_text}`));
         hit = deltaHay.some((h) => h.includes(term));
       }
       if (!hit && !unmatched.includes(original)) unmatched.push(original);
@@ -346,6 +348,7 @@ export class SearchEngine {
           status: live.status,
           kind: live.kind,
           trust: 'internal-memory',
+          ...hostedFrame(live),
           superseded_by: live.superseded_by,
           open_conflicts: live.open_conflicts
         };
@@ -366,6 +369,7 @@ export class SearchEngine {
       trust: row.trust,
       tier: row.tier,
       provenance: row.provenance,
+      ...hostedFrame(row),
       text: row.text,
       altPaths: JSON.parse(row.alt_paths_json || '[]')
     };
@@ -390,7 +394,7 @@ export class SearchEngine {
     ).map((r) => (isUntrustedTrust(r.trust)
       ? { ...r, untrusted: true, content_warning: UNTRUSTED_CONTENT_WARNING }
       : r));
-    return { sources: rows, status: this.status() };
+    return { sources: rows.map(row=>({...row,...hostedFrame(row)})), status: this.status() };
   }
 
   _buildFilterMatcher(input) {
@@ -520,18 +524,18 @@ export class SearchEngine {
 
     // 1. Exakt-Fast-Path (< 5 ms, umgeht Embedding & Reranker bei direkter Schlüssel-/ID-Suche!)
     const allChanges = this.canonicalStore
-      ? this.canonicalStore.getDeltaEntriesSince(c.meta.canonicalSeq || 0)
+      ? this.canonicalStore.getDeltaEntriesSince(c.meta.canonicalSeq || 0,{includeHistory})
       : [];
-    const deltaEntries = allChanges.filter(filter.matches);
+    const deltaEntries = allChanges.filter(row=>!row.masked && filter.matches(row));
     const deltaById = new Map(allChanges.map((r) => [r.id, r]));
 
     const exactKey = detectExactQueryKey(query);
     if (exactKey) {
       const t0 = performance.now();
-      const exactRows = c.stmts.exactKey.all(exactKey).filter(filter.matches)
-        .map((row) => deltaById.get(row.source_id) || row).filter(filter.matches);
+      const exactRows = c.stmts.exactKey.all(exactKey)
+        .filter(row=>!deltaById.has(row.source_id) && filter.matches(row));
       for (const d of deltaEntries) {
-        if (normalizeText(d.key) === exactKey || normalizeText(d.id) === exactKey || normalizeText(d.id.replace(/^memory_entries:/, '')) === exactKey) {
+        if (extractExactKeys(d.raw_text,[d.key]).includes(exactKey) || normalizeText(d.id) === exactKey || normalizeText(d.id.replace(/^memory_entries:/, '')) === exactKey) {
           if (!exactRows.some((r) => (r.source_id || r.id) === d.id)) exactRows.unshift(d);
         }
       }
@@ -594,6 +598,7 @@ export class SearchEngine {
     for (const term of keyLikeTerms) {
       const owners = new Set(); // trusted sources that carry this key
       for (const kh of c.stmts.exactKey.all(term)) {
+        if (deltaById.has(kh.source_id) || hostedFrame(kh).untrusted || !filter.matches(kh)) continue;
         const trusted = !isUntrustedTrust(kh.trust);
         if (trusted) {
           const cur = lexicalHits.get(kh.chunk_id) || { rankIdx: lexicalHits.size, bm25: 0, keyBoost: 0 };
@@ -603,7 +608,7 @@ export class SearchEngine {
         if (trusted && normalizeText(kh.key || '') === term) owners.add(kh.source_id);
       }
       for (const d of deltaEntries) {
-        if (normalizeText(d.key || '') === term) owners.add(d.id);
+        if (!hostedFrame(d).untrusted && normalizeText(d.key || '') === term) owners.add(d.id);
       }
       if (owners.size === 1) pinnedIds.add([...owners][0]);
     }
@@ -841,7 +846,7 @@ export class SearchEngine {
       if (succ && !includeHistory) {
         // Aktiven Nachfolger nachziehen; falls Nachfolger nicht auflösbar ist, Ursprungseintrag behalten (kein Blackholing!)
         const targetRow = this._loadSuccessorRow(succ.target);
-        if (filter?.hasFilter && !filter.matches(targetRow)) continue;
+        if (targetRow && filter?.hasFilter && !filter.matches(targetRow)) continue;
         if (targetRow && !overlay.deleted.has(succ.target) && !overlay.purged?.has(succ.target)) {
           pushUnique({
             ...item,
@@ -855,7 +860,7 @@ export class SearchEngine {
         }
       }
 
-      if (succ && includeHistory) {
+      if (succ && includeHistory && (!filter?.hasFilter || filter.matches(this._loadSuccessorRow(succ.target)))) {
         item.redirectNotice = `Überholt: ${id} → aktuell ${succ.target}${succ.reason ? ' (' + succ.reason + ')' : ''}`;
       }
       pushUnique(item);
@@ -938,6 +943,7 @@ export class SearchEngine {
         status: r.status,
         kind: r.kind,
         trust: r.trust,
+        ...hostedFrame(r),
         tier: r.tier,
         score: Number((item.score || 0).toFixed(5)),
         value: preview,

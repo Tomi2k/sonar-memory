@@ -67,6 +67,7 @@ parentPort.on('message', async (msg) => {
     let result;
     if (action === 'recall') {
       result = projectRecall(engine, payload.query, {
+        allowWorkspace:process.env.SONAR_RECALL_WORKSPACE==='1',
         roots:(process.env.SONAR_RECALL_ROOTS || '').split(':').filter(Boolean),
         namespaces:(process.env.SONAR_RECALL_NAMESPACES || '').split(',').filter(Boolean)
       });
