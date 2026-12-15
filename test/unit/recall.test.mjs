@@ -19,3 +19,99 @@ test('Unknown freshness or malformed queries fail closed',()=>{
     assert.deepEqual(projectRecall({},q).excerpts,[]);
   }
 });
+
+test('Age terms are words, not suffixes of unrelated nouns',()=>{
+  for(const phrase of ['Die Frage ist offen.', 'Die Aussage ist korrekt.', 'Die Vorlage ist aktuell.', 'The package is green.', 'The language is English.']){
+    assert.equal(selectEvidence(phrase,[phrase.split(' ')[1].toLowerCase()]),phrase);
+  }
+  for(const phrase of ['The visitor is aged eight.', 'The age is unknown.', 'Der Gast ist 8 Jahre alt.']){
+    assert.equal(selectEvidence(phrase,[phrase.split(' ')[0].toLowerCase()]),null);
+  }
+});
+
+test('Projection policy enforces freshness, status, scope, journal and response bounds',()=>{
+  const policy={namespaces:['garden'],roots:[]};
+  const row={id:'memory_entries:1',source_id:'memory_entries:1',key:'label',tier:'curated',status:'active',namespace:'garden',trust:'internal-memory',updated:1};
+  const live={...row,scope:'global',value:'The garden uses green labels.'};
+  const overlay={deleted:new Set(),purged:new Set(),superseded:new Map(),conflicts:new Map()};
+  const pending={maxSeq:5,pendingCount:2};
+  const store={
+    loadStatusOverlay:()=>overlay,
+    getDeltaEntriesSince:()=>[row],
+    retrieveById:()=>live,
+    pendingChangesSince:()=>pending
+  };
+  const engine={freshness:()=>({indexBuiltAt:'2026-01-15T10:00:00Z',stale:false}),
+    current:{meta:{canonicalSeq:1},db:{prepare:()=>({all:()=>[]})}},canonicalStore:store};
+  const ask=(q='garden')=>projectRecall(engine,q,policy).excerpts;
+  assert.deepEqual(ask(),[live.value]);
+  for(const q of ['','a','a\n','x'.repeat(129),'age','the and',null,{},'one two three four five six seven eight nine ten eleven twelve thirteen']) assert.deepEqual(ask(q),[]);
+  for(const r of [null,{...row,namespace:'unapproved'},{...row,status:'archived'},{...row,trust:'unknown'},{...row,tier:'archive'},{...row,superseded_by:'other'}]){
+    store.getDeltaEntriesSince=()=>r?[r]:[];
+    assert.deepEqual(ask(),[]);
+  }
+  store.getDeltaEntriesSince=()=>[row];
+  for (const rule of Object.values(overlay)) {
+    if (rule instanceof Set) rule.add(row.id); else rule.set(row.id,true);
+    assert.deepEqual(ask(),[]);
+    rule.clear();
+  }
+  for (const change of [{scope:'private'},{id:'other'},{namespace:'other'},{status:'deleted'},{superseded_by:'other'},{open_conflicts:[{}]},{value:{}}]) {
+    store.retrieveById=()=>({...live,...change});
+    assert.deepEqual(ask(),[]);
+  }
+  store.retrieveById=()=>live;
+  for(const count of [undefined,513]) {
+    store.pendingChangesSince=()=>({pendingCount:count});
+    assert.deepEqual(ask(),[]);
+  }
+  let n=0;
+  store.pendingChangesSince=()=>({...pending,maxSeq:n++});
+  assert.deepEqual(ask(),[]);
+  store.pendingChangesSince=()=>pending;
+  store.getDeltaEntriesSince=()=>[1,2,3,4].map(i=>({...row,id:'memory_entries:'+i,source_id:'memory_entries:'+i,updated:i}));
+  store.retrieveById=id=>({...live,id,value:'The garden uses variant '+id.slice(-1)+'.'});
+  assert.deepEqual(ask(),[4,3,2].map(i=>'The garden uses variant '+i+'.'));
+  assert.equal(selectEvidence({},['garden']),null);
+  assert.equal(selectEvidence('The garden has roses.',[]),null);
+  assert.equal(selectEvidence('x'.repeat(524289),['garden']),null);
+});
+
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import {createHash} from 'node:crypto';
+
+test('Projection policy rejects missing files, symlinks, size overflow and timeouts',t=>{
+  const dir=fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()),'garden-'));
+  t.after(()=>fs.rmSync(dir,{recursive:true,force:true}));
+  const file=path.join(dir,'plant.md'), link=path.join(dir,'copy.md');
+  const raw_text='The garden is green.';
+  const row={id:'markdown:garden:plant',source_id:'markdown:garden:plant',namespace:'markdown',key:'plant',
+    trust:'workspace-doc',tier:'curated',status:'current',uri:'file://'+file,raw_text,
+    hash:createHash('sha256').update(raw_text).digest('hex')};
+  const overlay={deleted:new Set(),purged:new Set(),superseded:new Map(),conflicts:new Map()};
+  const store={loadStatusOverlay:()=>overlay,getDeltaEntriesSince:()=>[],
+    pendingChangesSince:()=>({maxSeq:1,pendingCount:0})};
+  const engine={freshness:()=>({indexBuiltAt:'2026-01-15T10:00:00Z',stale:false}),
+    current:{meta:{},db:{prepare:()=>({all:()=>[{id:1},{id:2}]})},
+      stmts:{chunkWithSource:{get:()=>row}}},canonicalStore:store};
+  const ask=()=>projectRecall(engine,'garden',{roots:[dir],namespaces:[]}).excerpts;
+  assert.deepEqual(ask(),[]);
+  fs.writeFileSync(file,raw_text);
+  assert.deepEqual(ask(),[raw_text]);
+  fs.symlinkSync(file,link);
+  row.uri='file://'+link;
+  assert.deepEqual(ask(),[]);
+  row.uri='file://'+file;
+  row.text_len=524289;
+  assert.deepEqual(ask(),[]);
+  row.text_len=raw_text.length;
+  fs.truncateSync(file,524289);
+  assert.deepEqual(ask(),[]);
+  let tick=0;
+  t.mock.method(performance,'now',()=>tick+=2000);
+  assert.deepEqual(ask(),[]);
+  store.getDeltaEntriesSince=()=>[row];
+  assert.deepEqual(ask(),[]);
+});
