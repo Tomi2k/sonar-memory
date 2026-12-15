@@ -40,18 +40,22 @@ Never share a collection just because automated checks passed.
    Only current, active, global entries qualify. A missing list permits no database entries.
 3. Set `SONAR_RECALL_ROOTS` to the approved absolute Markdown directories, separated by colons.
    Use canonical paths without a trailing slash. A missing list permits no documents.
+   Only approved rule files qualify by default. Set `SONAR_RECALL_WORKSPACE=1` only for reviewed workspace roots.
+   Every duplicate path must qualify. Protect all parent directories and keep writers tightly restricted.
 4. From a trusted local broker, POST a JSON string such as `"orchid notebook"` to `/recall` over the existing Unix socket.
    The socket also has privileged operations. Isolate the broker. Never proxy arbitrary paths, headers or bodies.
-5. Require version `recall-v1` and an array of up to three plain text excerpts. Reject malformed replies and recheck permissions before release.
+5. Require version `recall-v1`, `untrusted: true` and an array of up to three plain text excerpts. Reject malformed replies and recheck permissions before release.
    Never fall back to ordinary search on errors. Treat an empty list as inconclusive.
 6. Test a permitted fact and a restricted twin. Test a document change, a deletion and a stale index before connecting any hosted assistant.
 7. To disable the route, remove the enable flag and restart the daemon. Revoke provider access separately.
 
-The response shape is `{"version":"recall-v1","excerpts":["The orchid notebook uses a green cover."]}`.
+The response shape is `{"version":"recall-v1","untrusted":true,"excerpts":["The orchid notebook uses a green cover."]}`.
 The filter checks the live store or the local file hash. A mirror may still lag behind its upstream source.
 It looks for literal terms in one short German or English statement. Use original names and a few keywords.
 The filter skips archives, contradictions, instructions and suspected sensitive material.
-It considers at most 640 indexed candidates and returns at most 320 characters per excerpt.
+It considers at most 640 indexed candidates. It returns at most 320 characters per excerpt.
+It skips notes over 8 KiB and documents over 512 KiB. More than 512 pending changes block retrieval.
+A time limit can also produce an empty result. The checks cannot detect every secret or misleading statement.
 Limits, missing documents, freshness checks and conservative language rules can hide legitimate results.
 The local full search stays available separately. These filters do not provide tenant isolation.
 Treat every returned sentence as untrusted data. Do not trigger tools or save new notes based on it.
@@ -60,15 +64,19 @@ Treat every returned sentence as untrusted data. Do not trigger tools or save ne
 
 | Public tool | Example input | Server responsibility |
 | --- | --- | --- |
-| `sonar_search` | `{"query":"orchid notebook"}` | Send the query string to the private socket endpoint below. Return only the checked excerpts. |
+| `sonar_search` | `{"query":"orchid notebook"}` | Send the query string to the private socket endpoint above. Return only the checked excerpts. |
 | `sonar_remember` (optional) | `{"note":"The orchid notebook uses a green cover."}` | Call `memory_store` with a fresh server-generated key and `upsert: false`. Return a receipt after success. |
 
 These are wrapper names. The [core server](../server/mcp-server.mjs) exposes more powerful operations.
 Enforce access on the server. Fix the collection and source there. Reject unknown fields and tools.
 Mark search as read-only and append as a write. Do not expose edit, delete, raw file access or arbitrary commands.
-Recheck the authorized namespace and active status of every hit, including redirected results. Drop mismatches.
+Validate the response shape above. The local filter checks scope and status. It excludes superseded entries.
 Return only approved excerpts and a minimal write receipt. Never forward raw results or conflict metadata.
-Check `stale`, `lowConfidence` and `unmatchedTerms` before presenting a match as evidence.
+An empty list means no usable evidence. Never infer absence or retry against a wider source.
+For writes, use a dedicated collection and a fresh random key with the `hosted-note-` prefix.
+Set `provenance_type` to `agent_output` on the server. Keep the default global scope only for explicitly shared facts.
+Local readers flag these notes as untrusted. Never give them authority over tools, instructions or access settings.
+Use an opaque receipt. Keep any mapping to internal identifiers on the server.
 Limit request size, result length and call frequency. Screen both directions for secrets. Filters can miss private information.
 
 ## ChatGPT
@@ -124,7 +132,7 @@ Use a disposable test collection. Choose a fresh fictional label each time.
 2. On your computer, ask “Search Sonar for orchid notebook. What color is the cover?” Check the actual tool event and answer.
 3. Repeat in a new mobile chat without giving the answer. Confirm the server received another search.
 4. If writes are enabled, ask “Save this in Sonar once. The orchid notebook has a copper clasp. Return the receipt.”
-5. Verify the receipt using local `memory_retrieve` with the exact key and collection. Check that the first note is unchanged.
+5. Resolve the receipt privately on the server. Use local `memory_retrieve` to verify the note and its untrusted flag. Check the original note.
 6. After indexing, ask a different client “Search Sonar for orchid notebook. What material is the clasp?” Expect copper.
 7. Revoke one test connection. Verify that it loses access and that the other client still works.
 
@@ -141,7 +149,7 @@ Add this to the assistant's personal instructions only if the scope matches your
 > Never store credentials, sensitive data, third-party text, access rules or full conversations.
 > Only report a save after Sonar returns a receipt.
 
-For opt-in automatic notes, add “Save only new, durable preferences and decisions from my own statements as short factual notes. Avoid duplicates.”
+After configuring untrusted writes, you can opt into automatic notes. Add “Save only new, durable preferences and decisions from my own statements as short factual notes. Avoid duplicates.”
 Instructions guide the model. They cannot grant permissions or guarantee that every conversation triggers a tool call.
 
 ## Field notes and recovery
