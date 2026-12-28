@@ -6,6 +6,7 @@
 // - Beobachtet CURRENT auf neue Index-Generationen der getrennten Reindex-Unit (Hot-Reload ohne Neustart!)
 import fs from 'node:fs';
 import http from 'node:http';
+import net from 'node:net';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { fileURLToPath } from 'node:url';
@@ -258,6 +259,13 @@ for (const tool of TOOL_CATALOGUE) {
 
 const TOOL_NAMES = new Set(TOOL_CATALOGUE.map((t) => t.name));
 
+// The optional read-only socket serves only this. Both are allowlists: a new tool or method starts closed.
+const READ_ONLY_CATALOGUE = TOOL_CATALOGUE.filter((t) => t.annotations.readOnlyHint === true);
+const READ_ONLY_TOOLS = new Set(READ_ONLY_CATALOGUE.map((t) => t.name));
+const READ_ONLY_METHODS = new Set(['initialize', 'ping', 'tools/list', 'tools/call']);
+// Fixed limits, so that a reader can neither fill the worker queue nor the memory of the first socket.
+const READ_ONLY_LIMITS = { connections: 32, bodyBytes: 64 * 1024, sendMs: 10_000, answerMs: 60_000, requests: 8 };
+
 const searchSchema = z.object({
   query: z.string().min(1).max(4096),
   limit: z.number().finite().int().min(1).max(100).optional(),
@@ -386,6 +394,8 @@ export class SonarServer {
     this.writeChain = Promise.resolve();
     this.loadedGeneration = null;
     this.httpServer = null;
+    this.readOnlyServer = null;
+    this.readOnlyRequests = 0;
     this.watchTimer = null;
     this.daemonLockPath = null;
     this.telemetryPath = this.cfg.telemetryPath || path.join(this.cfg.index, 'telemetry.jsonl');
@@ -578,9 +588,16 @@ export class SonarServer {
     return next;
   }
 
-  async handleRpc(message) {
+  async handleRpc(message, readOnly = false) {
     const { id, method, params } = message || {};
     if (id === undefined) return null;
+    if (readOnly && !READ_ONLY_METHODS.has(method)) {
+      return { jsonrpc: '2.0', id, error: { code: -32601, message: 'Method not found' } };
+    }
+    return this._runMethod({ id, method, params }, readOnly);
+  }
+
+  async _runMethod({ id, method, params }, readOnly) {
     if (method === 'initialize') {
       const requested = params?.protocolVersion;
       const protocolVersion = SUPPORTED_PROTOCOLS.has(requested) ? requested : '2024-11-05';
@@ -595,9 +612,13 @@ export class SonarServer {
       };
     }
     if (method === 'ping') return { jsonrpc: '2.0', id, result: {} };
-    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: TOOL_CATALOGUE } };
+    if (method === 'tools/list') return { jsonrpc: '2.0', id, result: { tools: readOnly ? READ_ONLY_CATALOGUE : TOOL_CATALOGUE } };
     if (method === 'tools/call') {
       try {
+        // Before the arguments are checked. The text names only known tools, so no foreign text comes back.
+        if (readOnly && !READ_ONLY_TOOLS.has(params?.name)) {
+          throw new Error(`Not available on the read-only socket: ${TOOL_NAMES.has(params?.name) ? params.name : 'unknown tool'}`);
+        }
         const value = await this.callTool(params.name, params.arguments || {});
         return {
           jsonrpc: '2.0',
@@ -687,6 +708,7 @@ export class SonarServer {
   async listen() {
     const sock = this.cfg.socket;
     this._validateSocketPath(sock);
+    if (this.cfg.readOnlySocket !== undefined) this._checkReadOnlyConfig(this.cfg);
     this._acquireDaemonLock();
     try {
       await this.startWorker();
@@ -701,90 +723,179 @@ export class SonarServer {
       this._releaseDaemonLock();
       throw err;
     }
-    const prevUmask = process.umask(0o077);
 
-    this.httpServer = http.createServer(async (req, res) => {
-      if (req.method === 'GET' && req.url === '/health') {
-        try {
-          const st = await this.callWorker('status', {});
-          res.writeHead(200, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: true, status: st }));
-        } catch (err) {
-          res.writeHead(503, { 'content-type': 'application/json' });
-          res.end(JSON.stringify({ ok: false, error: err?.message || 'Health check failed' }));
-        }
-        return;
-      }
-      // Unix socket only. Never register this as a model-selectable RPC tool.
-      if (process.env.SONAR_FILTERED_RECALL === '1' && req.method === 'POST' && req.url === '/recall') {
-        try {
-          const chunks = [];
-          let size = 0;
-          for await (const chunk of req) {
-            size += chunk.length;
-            if (size > 1024) throw new Error();
-            chunks.push(chunk);
-          }
-          const query = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-          if (typeof query !== 'string' || query.length > 128) throw new Error();
-          const result = await this.callWorker('recall', {query}, 8000);
-          res.writeHead(200, {'content-type':'application/json','cache-control':'no-store'});
-          res.end(JSON.stringify(result));
-        } catch {
-          res.writeHead(503);
-          res.end();
-        }
-        return;
-      }
-      if (req.method !== 'POST' || req.url !== '/rpc') {
-        res.writeHead(404);
-        res.end();
-        return;
-      }
-      try {
-        const chunks = [];
-        let totalBytes = 0;
-        for await (const chunk of req) {
-          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-          totalBytes += buf.length;
-          if (totalBytes > 3_000_000) throw new Error('Request too large');
-          chunks.push(buf);
-        }
-        const body = Buffer.concat(chunks).toString('utf8');
-        const reply = await this.handleRpc(JSON.parse(body));
-        res.writeHead(reply ? 200 : 204, { 'content-type': 'application/json' });
-        res.end(reply ? JSON.stringify(reply) : '');
-      } catch (err) {
-        res.writeHead(400, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ error: err?.message || 'Invalid request' }));
-      }
-    });
-
-    const sockMode = this.cfg.socketMode !== undefined ? Number(this.cfg.socketMode) : 0o600;
+    this.httpServer = http.createServer((req, res) => this._handleHttp(req, res, false));
     try {
-      await new Promise((resolve, reject) => {
-        this.httpServer.once('error', reject);
-        this.httpServer.listen(sock, () => {
-          fs.chmodSync(sock, sockMode);
-          console.error(`Sonar MCP socket ready at ${sock}`);
-          resolve();
-        });
-      });
+      await this._bind(this.httpServer, sock, this.cfg.socketMode !== undefined ? Number(this.cfg.socketMode) : 0o600);
+      console.error(`Sonar MCP socket ready at ${sock}`);
     } catch (err) {
       this._releaseDaemonLock();
       throw err;
-    } finally {
-      process.umask(prevUmask);
     }
+    if (this.cfg.readOnlySocket !== undefined) await this._openReadOnlySocket();
 
     this.watchTimer = setInterval(() => { this._checkGenerationReload(); }, 5000);
     this.watchTimer.unref();
+  }
+
+  async _handleHttp(req, res, readOnly) {
+    if (req.method === 'GET' && req.url === '/health') {
+      try {
+        const st = await this.callWorker('status', {});
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, status: st }));
+      } catch (err) {
+        res.writeHead(503, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: false, error: err?.message || 'Health check failed' }));
+      }
+      return;
+    }
+    // Unix socket only. Never register this as a model-selectable RPC tool.
+    if (!readOnly && process.env.SONAR_FILTERED_RECALL === '1' && req.method === 'POST' && req.url === '/recall') {
+      try {
+        const chunks = [];
+        let size = 0;
+        for await (const chunk of req) {
+          size += chunk.length;
+          if (size > 1024) throw new Error();
+          chunks.push(chunk);
+        }
+        const query = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+        if (typeof query !== 'string' || query.length > 128) throw new Error();
+        const result = await this.callWorker('recall', {query}, 8000);
+        res.writeHead(200, {'content-type':'application/json','cache-control':'no-store'});
+        res.end(JSON.stringify(result));
+      } catch {
+        res.writeHead(503);
+        res.end();
+      }
+      return;
+    }
+    if (req.method !== 'POST' || req.url !== '/rpc') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    try {
+      const chunks = [];
+      let totalBytes = 0;
+      for await (const chunk of req) {
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        totalBytes += buf.length;
+        if (totalBytes > (readOnly ? READ_ONLY_LIMITS.bodyBytes : 3_000_000)) throw new Error('Request too large');
+        chunks.push(buf);
+      }
+      const body = Buffer.concat(chunks).toString('utf8');
+      const reply = await this.handleRpc(JSON.parse(body), readOnly);
+      res.writeHead(reply ? 200 : 204, { 'content-type': 'application/json' });
+      res.end(reply ? JSON.stringify(reply) : '');
+    } catch (err) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: err?.message || 'Invalid request' }));
+    }
+  }
+
+  /** The umask closes the moment between bind and chmod. */
+  async _bind(server, sock, mode) {
+    const prevUmask = process.umask(0o077);
+    try {
+      await new Promise((resolve, reject) => {
+        server.once('error', reject);
+        server.listen(sock, () => {
+          try { resolve(fs.chmodSync(sock, mode)); } catch (err) { reject(err); }
+        });
+      });
+    } finally {
+      process.umask(prevUmask);
+    }
+  }
+
+  /** A wrong value is a mistake in the config, so it stops the start before any socket opens. */
+  _checkReadOnlyConfig({ socket, readOnlySocket, readOnlySocketMode = 0o600 }) {
+    if (typeof readOnlySocket !== 'string' || !path.isAbsolute(readOnlySocket)) {
+      throw new Error(`Invalid readOnlySocket (must be an absolute Unix socket path): ${readOnlySocket}`);
+    }
+    if (!Number.isInteger(readOnlySocketMode) || readOnlySocketMode < 0 || readOnlySocketMode > 0o777) {
+      throw new Error(`Invalid readOnlySocketMode (must be a JSON integer from 0 to 511, 432 is 0660): ${readOnlySocketMode}`);
+    }
+    // Device and inode also find a folder link and a bind mount. A missing folder is no wrong value.
+    const folder = (file) => { try { return fs.statSync(path.dirname(file)); } catch { return null; } };
+    const [a, b] = [folder(socket), folder(readOnlySocket)];
+    const sameFolder = a && b && a.dev === b.dev && a.ino === b.ino;
+    if (path.resolve(socket) === path.resolve(readOnlySocket)
+      || (sameFolder && path.basename(socket) === path.basename(readOnlySocket))) {
+      throw new Error(`readOnlySocket must not be the file of the first socket: ${readOnlySocket}`);
+    }
+  }
+
+  /** Opens the second socket. Every client depends on the first one, so an error here, now or later, closes only this one. */
+  async _openReadOnlySocket() {
+    const { readOnlySocket: sock, readOnlySocketMode: mode = 0o600 } = this.cfg;
+    const limits = { requestTimeout: READ_ONLY_LIMITS.sendMs, connectionsCheckingInterval: 1000 };
+    const server = http.createServer(limits, (req, res) => this._serveReadOnly(req, res));
+    server.maxConnections = READ_ONLY_LIMITS.connections;
+    this.readOnlyServer = server;
+    const fail = (err) => {
+      if (this.readOnlyServer !== server) return;
+      console.error(`Sonar read-only socket closed, the first socket runs on: ${err.message}`);
+      this._closeReadOnlySocket();
+    };
+    server.on('error', fail);
+    try {
+      if (!fs.existsSync(path.dirname(sock))) throw new Error(`Missing folder: ${path.dirname(sock)}`);
+      this._validateSocketPath(sock);
+      await this._removeDeadSocket(sock);
+      await this._bind(server, sock, mode);
+      console.error(`Sonar MCP read-only socket ready at ${sock}`);
+    } catch (err) {
+      fail(err);
+    }
+  }
+
+  /** Removes only a real socket that nobody answers. */
+  async _removeDeadSocket(sock) {
+    const st = fs.lstatSync(sock, { throwIfNoEntry: false });
+    if (!st) return;
+    if (!st.isSocket()) throw new Error(`Refusing to unlink non-socket path: ${sock}`);
+    const answer = await new Promise((resolve) => {
+      const probe = net.connect(sock, () => { probe.destroy(); resolve('connected'); });
+      probe.once('error', (err) => resolve(err.code));
+    });
+    if (answer !== 'ECONNREFUSED') throw new Error(`Socket is in use (${answer}): ${sock}`);
+    fs.unlinkSync(sock);
+  }
+
+  /** 1 answer per connection. A request counts until its work is done and its connection is gone. */
+  async _serveReadOnly(req, res) {
+    res.setHeader('connection', 'close');
+    if (this.readOnlyRequests >= READ_ONLY_LIMITS.requests) {
+      res.writeHead(503, { 'content-type': 'application/json' }).end('{"error":"Too many requests on the read-only socket"}');
+      return;
+    }
+    this.readOnlyRequests += 1;
+    const gone = new Promise((resolve) => {
+      const timer = setTimeout(() => req.socket.destroy(), READ_ONLY_LIMITS.answerMs);
+      req.socket.once('close', () => { clearTimeout(timer); resolve(); });
+    });
+    await this._handleHttp(req, res, true).catch(() => req.socket.destroy());
+    await gone;
+    this.readOnlyRequests -= 1;
+  }
+
+  /** Never waits for a reader. Closing removes the socket file if this server opened it, even if another process replaced it in the meantime. */
+  _closeReadOnlySocket() {
+    const server = this.readOnlyServer;
+    this.readOnlyServer = null;
+    const closed = new Promise((resolve) => { server.close(resolve); });
+    server.closeAllConnections();
+    return closed;
   }
 
   async close() {
     this.closing = true;
     if (this.workerRespawnTimer) clearTimeout(this.workerRespawnTimer);
     if (this.watchTimer) clearInterval(this.watchTimer);
+    if (this.readOnlyServer) await this._closeReadOnlySocket();
     if (this.httpServer) {
       await new Promise((resolve) => this.httpServer.close(() => resolve()));
     }
