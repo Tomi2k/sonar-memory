@@ -23,9 +23,9 @@ export function resolveConfigPaths(cfg = {}) {
       out[key] = path.resolve(expandHome(out[key]));
     }
   }
-  // Never call path.resolve() on socket: relative or numeric values (e.g. "8080") must be rejected by _validateSocketPath().
-  if (typeof out.socket === 'string' && out.socket) {
-    out.socket = expandHome(out.socket);
+  // Never call path.resolve() on a socket: relative or numeric values (e.g. "8080") must be rejected by the server.
+  for (const key of ['socket', 'readOnlySocket']) {
+    if (typeof out[key] === 'string' && out[key]) out[key] = expandHome(out[key]);
   }
   if (Array.isArray(out.sources)) {
     out.sources = out.sources.map((s) => (typeof s === 'string' && s ? path.resolve(expandHome(s)) : s)).filter(Boolean);
