@@ -132,6 +132,39 @@ You should see `"ok": true` in `tunnel-status.json` and your VPS index stats ret
 
 ---
 
+## Read-only access for one client
+
+The first socket serves all tools. A client that only reads, such as a dashboard on another server, can use an optional second socket instead. It serves only the tools with `readOnlyHint: true` and `GET /health`. The steps continue Step 1 on the VPS.
+
+1. Create an SSH account for this client. Add its key only in step 4, because that step limits what the key opens. Do **not** add the account to the group `sonar`: that group opens the first socket. The chroot folder and all folders above it belong to `root` with mode `0755`. Mode `2750` gives the socket the group of the account:
+   ```bash
+   sudo useradd --create-home --user-group --shell /usr/sbin/nologin sonar-reader
+   sudo install -d -o root -g root -m 0755 /srv/sonar-reader
+   sudo install -d -o sonar -g sonar-reader -m 2750 /srv/sonar-reader/read
+   ```
+2. Add two keys to `/etc/sonar/config.json`: `"readOnlySocket": "/srv/sonar-reader/read/mcp.sock"` and `"readOnlySocketMode": 432`. The mode is a JSON integer from 0 to 511: `432` is `0660`, the default `384` is `0600`.
+3. Run `sudo systemctl edit sonar.service`, add `ReadWritePaths=-/srv/sonar-reader/read` under `[Service]`, and restart the service. Keep the `-`: without it, a missing folder stops the whole service.
+4. Restrict the account with this block at the end of `/etc/ssh/sshd_config`. Check the file with `sudo sshd -t`, reload `sshd`, and only then add the key of the client. `PermitOpen` does not limit Unix sockets, but the chroot does:
+   ```sshdconfig
+   Match User sonar-reader
+       ChrootDirectory /srv/sonar-reader
+       AllowStreamLocalForwarding local
+       AllowTcpForwarding no
+       AllowAgentForwarding no
+       X11Forwarding no
+       PermitTunnel no
+       PermitTTY no
+       ForceCommand /usr/sbin/nologin
+   ```
+5. On the client, forward the path inside the chroot: `ssh -N -o ExitOnForwardFailure=yes -L /path/on/client/mcp.sock:/read/mcp.sock sonar-reader@203.0.113.10`.
+6. On the client, check which socket answers: `curl --unix-socket /path/on/client/mcp.sock http://localhost/rpc -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}'`. The second one names no writing tool. Use only `tools/list` for this check, because a wrong call can write on the first socket.
+
+A wrong value stops the start. If the second socket cannot open or fails later, the service logs one line and the first socket runs on. Fixed limits protect the first socket: 32 connections, one answer per connection, 64 KiB per body, 10 seconds to send a request, 60 seconds to get the answer, 8 requests at a time. Above a limit the client gets an HTTP error or a closed connection. Both sockets share one search worker.
+
+> **Warning:** The key of this client opens all entries of all namespaces, also entries that are only marked as deleted. Give it only to a client that may read all of them. `memory_purge` removes an entry for good.
+
+---
+
 ## Security & Limits
 
 - **No exposed TCP ports:** Sonar never binds a network port. Socket paths must be absolute Unix paths (rejecting numeric ports, relative paths, `..`, and `:`). SSH runs with `StreamLocalBindUnlink=yes`, `StreamLocalBindMask=0177`, `ExitOnForwardFailure=yes`, `ForwardAgent=no`, `ForwardX11=no`, `PermitLocalCommand=no`, and `BatchMode=yes`.
