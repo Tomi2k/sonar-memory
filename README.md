@@ -140,6 +140,7 @@ Single-machine local mode above is all you need if you work on one computer. If 
 - **Self-healing SSH Unix-socket tunnel (`addons/remote-vps/remote-tunnel.py`):** Forwards the remote Unix socket to your laptop, detects macOS route/VPN/sleep changes, and automatically fails over across ordered SSH targets (e.g. WireGuard first, public SSH second).
 - **Resilient MCP proxy (`addons/remote-vps/remote-client.py`):** Keeps your agent's MCP session alive across transient Wi-Fi or VPN drops instead of failing the session.
 - **Server watchdog (`addons/remote-vps/sonar-watchdog.py`):** Checks `/health` every 2 minutes via systemd timer, cleans up detached `sonar-mcp` orphans, and restarts `sonar.service` if unhealthy.
+- **Optional read-only socket:** Gives one client, for example a dashboard, all reading tools and no writing tool.
 
 Full step-by-step setup and security notes: **[`docs/remote-vps.md`](docs/remote-vps.md)**.
 
